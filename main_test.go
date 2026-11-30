@@ -1,0 +1,229 @@
+package main
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCommandHelpAndErrors(t *testing.T) {
+	cmd := newCommand()
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"--help"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"browsemd [directory]", "--addr", "--help"} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("help missing %q", want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"too many directories", []string{"one", "two"}, "accepts at most 1 arg"},
+		{"unknown flag", []string{"--unknown"}, "unknown flag"},
+		{"missing address", []string{"--addr"}, "flag needs an argument"},
+		{"flag after directory", []string{filepath.Join(t.TempDir(), "missing"), "--addr", "127.0.0.1:0"}, "open directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newCommand()
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func testBrowser(t *testing.T) (*browser, string) {
+	t.Helper()
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return newBrowser(root), dir
+}
+
+func writeFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func request(b *browser, method, target string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	b.ServeHTTP(w, httptest.NewRequest(method, target, nil))
+	return w
+}
+
+func TestDirectoryBrowsing(t *testing.T) {
+	b, dir := testBrowser(t)
+	for _, name := range []string{"notes", "empty"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, dir, "hello #&.MD", "# Hello")
+	writeFile(t, dir, "draft.markdown", "# Draft")
+	writeFile(t, dir, "private.txt", "private")
+	writeFile(t, dir, ".hidden.md", "hidden")
+	w := request(b, http.MethodGet, "/")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{`href="/notes/"`, `href="/hello%20%23&amp;.MD"`, "draft.markdown"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in %s", want, body)
+		}
+	}
+	for _, unwanted := range []string{"private.txt", ".hidden.md"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("listing includes %q", unwanted)
+		}
+	}
+	if strings.Index(body, `href="/notes/"`) > strings.Index(body, "draft.markdown") {
+		t.Error("directories should precede files")
+	}
+	w = request(b, http.MethodGet, "/notes?x=1")
+	if w.Code != http.StatusMovedPermanently || w.Header().Get("Location") != "/notes/?x=1" {
+		t.Fatalf("directory redirect = %d, %q", w.Code, w.Header().Get("Location"))
+	}
+	w = request(b, http.MethodGet, "/empty/")
+	if !strings.Contains(w.Body.String(), "No Markdown files or subdirectories.") {
+		t.Error("missing empty directory message")
+	}
+}
+
+func TestMarkdownRenderingAndRefresh(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "readme.md", "# Hello\n\n~~old~~\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n- [x] Done\n\n```go\nfmt.Println(\"hello\")\n```\n\n[Next](next.md#next)\n\n![Picture](image.png)\n")
+	w := request(b, http.MethodGet, "/readme.md")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("unexpected response: %d, %v", w.Code, w.Header())
+	}
+	for _, want := range []string{`<h1 id="hello">Hello</h1>`, "<del>old</del>", "<table>", `type="checkbox"`, `class="language-go"`, `href="next.md#next"`, `src="image.png"`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing rendered output %q", want)
+		}
+	}
+	writeFile(t, dir, "readme.md", "# Updated")
+	w = request(b, http.MethodGet, "/readme.md")
+	if !strings.Contains(w.Body.String(), ">Updated</h1>") || strings.Contains(w.Body.String(), ">Hello</h1>") {
+		t.Error("request did not render the updated file")
+	}
+	w = request(b, http.MethodHead, "/readme.md")
+	if w.Code != http.StatusOK || w.Body.Len() != 0 {
+		t.Errorf("HEAD = %d, body length %d", w.Code, w.Body.Len())
+	}
+}
+
+func TestMermaidRenderingAssets(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "diagrams.md", "```mermaid\ngraph TD\nA[\"<script>alert(1)</script>\"] --> B\n```\n\n```go\nprintln(\"hello\")\n```\n")
+	w := request(b, http.MethodGet, "/diagrams.md")
+	body := w.Body.String()
+	for _, want := range []string{
+		`<code class="language-mermaid">graph TD`,
+		`&lt;script&gt;alert(1)&lt;/script&gt;`,
+		`<code class="language-go">`,
+		`src="/.browsemd/mermaid.min.js"`,
+		`src="/.browsemd/render-mermaid.js"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Error("diagram source was not escaped")
+	}
+	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'self';") {
+		t.Error("local diagram scripts are not permitted")
+	}
+	for _, asset := range []string{"/.browsemd/mermaid.min.js", "/.browsemd/render-mermaid.js"} {
+		w = request(b, http.MethodGet, asset)
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/javascript; charset=utf-8" || w.Body.Len() == 0 {
+			t.Errorf("%s: unexpected response %d, %v", asset, w.Code, w.Header())
+		}
+		w = request(b, http.MethodHead, asset)
+		if w.Code != http.StatusOK || w.Body.Len() != 0 {
+			t.Errorf("%s: HEAD = %d, body length %d", asset, w.Code, w.Body.Len())
+		}
+	}
+	writeFile(t, dir, "plain.md", "```go\nprintln(\"hello\")\n```")
+	if strings.Contains(request(b, http.MethodGet, "/plain.md").Body.String(), `src="/.browsemd/`) {
+		t.Error("Mermaid scripts loaded on a page without diagrams")
+	}
+}
+
+func TestUnsafeMarkdownIsNotExecutable(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "unsafe.md", "<script>alert('bad')</script>\n\n<img src=x onerror=alert(1)>\n\n[bad](javascript:alert%281%29)\n\n![external](https://example.com/image.png)\n")
+	w := request(b, http.MethodGet, "/unsafe.md")
+	body := w.Body.String()
+	for _, unwanted := range []string{"<script", "onerror=", `href="javascript:`} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("unsafe output %q", unwanted)
+		}
+	}
+	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "img-src 'self';") {
+		t.Error("remote images are not blocked")
+	}
+}
+
+func TestFileAccessRestrictions(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, ".secret.md", "hidden")
+	writeFile(t, dir, "source.go", "private")
+	writeFile(t, dir, "vector.svg", "<svg/>")
+	outside := t.TempDir()
+	writeFile(t, outside, "outside.md", "outside-secret")
+	if err := os.Symlink(filepath.Join(outside, "outside.md"), filepath.Join(dir, "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"/.secret.md", "/source.go", "/vector.svg", "/missing.md", "/../outside.md", "/%2e%2e/outside.md", "/escape.md", "/a%5Cb.md", "//outside.md"} {
+		t.Run(target, func(t *testing.T) {
+			w := request(b, http.MethodGet, target)
+			if w.Code < 400 || strings.Contains(w.Body.String(), "outside-secret") {
+				t.Errorf("restricted path served: %d: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+	writeFile(t, dir, "inside.md", "# Inside")
+	if err := os.Symlink("inside.md", filepath.Join(dir, "alias.md")); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(b, http.MethodGet, "/alias.md"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), ">Inside</h1>") {
+		t.Error("in-root symlink should be readable")
+	}
+	w := request(b, http.MethodPost, "/")
+	if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET, HEAD" {
+		t.Error("POST was not rejected")
+	}
+}
+
+func TestLocalImages(t *testing.T) {
+	b, dir := testBrowser(t)
+	image := "\x89PNG\r\n\x1a\n"
+	writeFile(t, dir, "image.png", image)
+	w := request(b, http.MethodGet, "/image.png")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != image {
+		t.Fatalf("unexpected image response: %d, %v, %q", w.Code, w.Header(), w.Body.String())
+	}
+	w = request(b, http.MethodHead, "/image.png")
+	if w.Code != http.StatusOK || w.Body.Len() != 0 {
+		t.Error("image HEAD should not return a body")
+	}
+}

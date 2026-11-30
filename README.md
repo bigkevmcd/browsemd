@@ -1,0 +1,49 @@
+# browsemd
+
+A local, on-demand Markdown browser written in Go.
+
+## Usage
+
+```sh
+go run . /path/to/markdown
+```
+
+Open <http://127.0.0.1:8080> in a browser. The directory defaults to the current
+directory. Browse subdirectories and select a `.md` or `.markdown` file to render
+it. Refresh the page to see edits; no generated HTML is written to disk.
+
+```sh
+go build -o browsemd .
+./browsemd --addr 127.0.0.1:9000 /path/to/markdown
+```
+
+The CLI is built with [Cobra](https://github.com/spf13/cobra). Flags can appear
+before or after the directory argument. Use `--help` for usage or
+`--addr 127.0.0.1:0` to let the OS choose a free port; the actual URL is printed
+at startup. Stop with Ctrl-C.
+
+## Rendering and file access
+
+- Supports GitHub-flavored Markdown: tables, task lists, strikethrough, and
+  fenced code blocks. Headings have IDs for fragment links.
+- Fenced `mermaid` code blocks are rendered as diagrams in the browser. Mermaid
+  11.12.3 is bundled for offline use (see [license](assets/mermaid-LICENSE));
+  JavaScript is required, and invalid diagrams retain their source with an error
+  message.
+- Relative Markdown links and local PNG, JPEG, GIF, WebP, AVIF, and ICO images
+  resolve relative to the document. Encode spaces and special URL characters
+  in Markdown destinations (for example, `notes%20today.md`).
+- Raw HTML and unsafe link destinations are disabled. Remote images and scripts
+  are blocked by the page's content security policy.
+- Only Markdown files and the listed image formats are served. Hidden paths
+  are unavailable, and filesystem access is confined to the selected directory,
+  including symlink targets. Non-hidden symlinked Markdown files inside the
+  directory are supported; symlinked directories are not listed.
+- There is no authentication. The default bind address is loopback; binding to
+  a public address makes the selected documents available to others.
+
+## Tests
+
+```sh
+go test ./...
+```
