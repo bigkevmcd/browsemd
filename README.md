@@ -30,9 +30,11 @@ at startup. Stop with Ctrl-C.
   11.12.3 is bundled for offline use (see [license](assets/mermaid-LICENSE));
   JavaScript is required, and invalid diagrams retain their source with an error
   message.
-- Relative Markdown links and local PNG, JPEG, GIF, WebP, AVIF, and ICO images
+- Relative Markdown links and local PNG, JPEG, GIF, WebP, AVIF, ICO, and SVG images
   resolve relative to the document. Encode spaces and special URL characters
   in Markdown destinations (for example, `notes%20today.md`).
+- SVG files are sandboxed when opened directly; scripts and external resources
+  inside them are blocked.
 - Raw HTML and unsafe link destinations are disabled. Remote images and scripts
   are blocked by the page's content security policy.
 - Only Markdown files and the listed image formats are served. Hidden paths

@@ -187,13 +187,16 @@ func TestFileAccessRestrictions(t *testing.T) {
 	b, dir := testBrowser(t)
 	writeFile(t, dir, ".secret.md", "hidden")
 	writeFile(t, dir, "source.go", "private")
-	writeFile(t, dir, "vector.svg", "<svg/>")
 	outside := t.TempDir()
 	writeFile(t, outside, "outside.md", "outside-secret")
+	writeFile(t, outside, "outside.svg", "<svg/>")
 	if err := os.Symlink(filepath.Join(outside, "outside.md"), filepath.Join(dir, "escape.md")); err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{"/.secret.md", "/source.go", "/vector.svg", "/missing.md", "/../outside.md", "/%2e%2e/outside.md", "/escape.md", "/a%5Cb.md", "//outside.md"} {
+	if err := os.Symlink(filepath.Join(outside, "outside.svg"), filepath.Join(dir, "escape.svg")); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"/.secret.md", "/source.go", "/missing.md", "/../outside.md", "/%2e%2e/outside.md", "/escape.md", "/escape.svg", "/.hidden.svg", "/a%5Cb.md", "//outside.md"} {
 		t.Run(target, func(t *testing.T) {
 			w := request(b, http.MethodGet, target)
 			if w.Code < 400 || strings.Contains(w.Body.String(), "outside-secret") {
@@ -225,5 +228,31 @@ func TestLocalImages(t *testing.T) {
 	w = request(b, http.MethodHead, "/image.png")
 	if w.Code != http.StatusOK || w.Body.Len() != 0 {
 		t.Error("image HEAD should not return a body")
+	}
+}
+
+func TestLocalSVGImages(t *testing.T) {
+	b, dir := testBrowser(t)
+	if err := os.Mkdir(filepath.Join(dir, "docs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	svg := `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50"/></svg>`
+	writeFile(t, dir, "docs/diagram.SVG", svg)
+	writeFile(t, dir, "docs/page.md", "![Diagram](./diagram.SVG)")
+	w := request(b, http.MethodGet, "/docs/page.md")
+	if !strings.Contains(w.Body.String(), `src="./diagram.SVG"`) {
+		t.Fatal("relative SVG image missing from rendered Markdown")
+	}
+	w = request(b, http.MethodGet, "/docs/diagram.SVG")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/svg+xml" || w.Body.String() != svg {
+		t.Fatalf("unexpected SVG response: %d, %v, %q", w.Code, w.Header(), w.Body.String())
+	}
+	csp := w.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "sandbox") || strings.Contains(csp, "script-src") {
+		t.Errorf("SVG response has unsafe CSP: %s", csp)
+	}
+	w = request(b, http.MethodHead, "/docs/diagram.SVG")
+	if w.Code != http.StatusOK || w.Body.Len() != 0 || !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Error("SVG HEAD should return secure headers and no body")
 	}
 }

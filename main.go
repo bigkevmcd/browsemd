@@ -148,6 +148,8 @@ func imageType(name string) string {
 		return "image/avif"
 	case ".ico":
 		return "image/x-icon"
+	case ".svg":
+		return "image/svg+xml"
 	}
 	return ""
 }
@@ -247,6 +249,9 @@ func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.Mermaid = bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
 	} else if contentType := imageType(name); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
+		if contentType == "image/svg+xml" {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; base-uri 'none'; frame-ancestors 'none'")
+		}
 		http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 		return
 	} else {
