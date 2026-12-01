@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	_ "embed"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -17,8 +19,9 @@ import (
 	"os"
 	"os/signal"
 	"path"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,9 +35,7 @@ import (
 )
 
 func main() {
-	if err := newCommand().Execute(); err != nil {
-		log.Fatal(err)
-	}
+	cobra.CheckErr(newCommand().ExecuteContext(context.Background()))
 }
 
 func newCommand() *cobra.Command {
@@ -50,14 +51,20 @@ func newCommand() *cobra.Command {
 			if len(args) == 1 {
 				dir = args[0]
 			}
-			return run(dir, addr)
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return run(ctx, dir, addr)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
 	return cmd
 }
 
-func run(dir, addr string) error {
+// shutdownTimeout bounds how long in-flight requests may delay shutdown.
+var shutdownTimeout = 5 * time.Second
+
+// run serves dir on addr until ctx is cancelled.
+func run(ctx context.Context, dir, addr string) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("open directory: %w", err)
@@ -67,13 +74,17 @@ func run(dir, addr string) error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	return serve(ctx, root, listener)
+}
+
+// serve serves root on listener until ctx is cancelled, then shuts down
+// gracefully, forcing connections closed after shutdownTimeout.
+func serve(ctx context.Context, root *os.Root, listener net.Listener) error {
 	server := &http.Server{
 		Handler:           newBrowser(root),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	log.Printf("Browsing %s at http://%s", root.Name(), listener.Addr())
@@ -81,7 +92,7 @@ func run(dir, addr string) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			_ = server.Close()
@@ -97,6 +108,7 @@ func run(dir, addr string) error {
 type browser struct {
 	root     *os.Root
 	markdown goldmark.Markdown
+	titles   titleCache
 }
 
 func newBrowser(root *os.Root) *browser {
@@ -123,6 +135,7 @@ type page struct {
 	Content template.HTML
 	Mermaid bool
 	Sidebar []documentLink
+	Version string
 }
 
 type documentLink struct {
@@ -130,6 +143,116 @@ type documentLink struct {
 	Name    string
 	URL     string
 	Current bool
+}
+
+// maxMarkdownSize bounds how much of a single Markdown file is read into memory.
+const maxMarkdownSize = 10 << 20
+
+var errTooLarge = errors.New("file too large")
+
+type cachedTitle struct {
+	modTime time.Time
+	size    int64
+	title   string
+}
+
+// titleCache avoids re-reading and re-parsing unchanged documents when
+// building the sidebar. Entries are keyed by path and validated against the
+// file's modification time and size, so edits are picked up immediately.
+type titleCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedTitle
+}
+
+func (c *titleCache) get(name string, info fs.FileInfo) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[name]
+	if !ok || e.size != info.Size() || !e.modTime.Equal(info.ModTime()) {
+		return "", false
+	}
+	return e.title, true
+}
+
+func (c *titleCache) put(name string, info fs.FileInfo, title string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedTitle)
+	}
+	c.entries[name] = cachedTitle{modTime: info.ModTime(), size: info.Size(), title: title}
+}
+
+// compareNames orders names case-insensitively, falling back to a byte
+// comparison so the order is deterministic.
+func compareNames(a, b string) int {
+	if c := strings.Compare(strings.ToLower(a), strings.ToLower(b)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+// compareEntries orders directories before files, then by name.
+func compareEntries(a, b entry) int {
+	if a.Dir != b.Dir {
+		if a.Dir {
+			return -1
+		}
+		return 1
+	}
+	return compareNames(a.Name, b.Name)
+}
+
+// isHiddenName reports whether a single directory entry name must not be
+// listed or served.
+func isHiddenName(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.Contains(name, "\\")
+}
+
+// requestName converts a URL path into a cleaned root-relative name. It
+// reports false for paths that are invalid or refer to hidden entries.
+func requestName(urlPath string) (string, bool) {
+	name := strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/")
+	if name == "" {
+		return ".", true
+	}
+	if !fs.ValidPath(name) {
+		return "", false
+	}
+	for component := range strings.SplitSeq(name, "/") {
+		if component != "." && isHiddenName(component) {
+			return "", false
+		}
+	}
+	return name, true
+}
+
+// readLimited reads all of r, failing with errTooLarge past maxMarkdownSize.
+func readLimited(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxMarkdownSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxMarkdownSize {
+		return nil, errTooLarge
+	}
+	return data, nil
+}
+
+// documentTitle returns the first level-one heading of source, or fallback.
+func (b *browser) documentTitle(source []byte, fallback string) string {
+	title := fallback
+	document := b.markdown.Parser().Parse(text.NewReader(source))
+	_ = ast.Walk(document, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if heading, ok := node.(*ast.Heading); entering && ok && heading.Level == 1 {
+			if value := strings.Join(strings.Fields(headingText(heading, source)), " "); value != "" {
+				title = value
+			}
+			return ast.WalkStop, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	return title
 }
 
 func (b *browser) documentLinks(current string) ([]documentLink, error) {
@@ -143,48 +266,55 @@ func (b *browser) documentLinks(current string) ([]documentLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Name() < items[j].Name() })
+	slices.SortFunc(items, func(a, b fs.DirEntry) int { return compareNames(a.Name(), b.Name()) })
 	var links []documentLink
 	for _, item := range items {
-		if item.IsDir() || strings.HasPrefix(item.Name(), ".") || strings.Contains(item.Name(), "\\") || !isMarkdown(item.Name()) {
+		if item.IsDir() || isHiddenName(item.Name()) || !isMarkdown(item.Name()) {
 			continue
 		}
 		name := path.Join(dir, item.Name())
-		source, err := b.readMarkdown(name)
+		title, err := b.titleFor(name, item.Name())
+		if isEscapeError(err) {
+			continue
+		}
 		if err != nil {
 			log.Printf("read sidebar document %q: %v", name, err)
 			continue
 		}
-		title := item.Name()
-		document := b.markdown.Parser().Parse(text.NewReader(source))
-		_ = ast.Walk(document, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
-			if heading, ok := node.(*ast.Heading); entering && ok && heading.Level == 1 {
-				if value := strings.Join(strings.Fields(headingText(heading, source)), " "); value != "" {
-					title = value
-				}
-				return ast.WalkStop, nil
-			}
-			return ast.WalkContinue, nil
-		})
 		links = append(links, documentLink{Title: title, Name: item.Name(), URL: fileURL(name, false), Current: name == current})
 	}
 	return links, nil
 }
 
-func (b *browser) readMarkdown(name string) ([]byte, error) {
-	file, err := b.root.Open(name)
+// titleFor returns the sidebar title for the document name. Oversized
+// documents are still listed, using their filename.
+func (b *browser) titleFor(name, fallback string) (string, error) {
+	// Stat before opening: opening a FIFO would block indefinitely.
+	info, err := b.root.Stat(name)
 	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", name)
+		return "", fmt.Errorf("%s is not a regular file", name)
 	}
-	return io.ReadAll(file)
+	file, err := b.root.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	if title, ok := b.titles.get(name, info); ok {
+		return title, nil
+	}
+	source, err := readLimited(file)
+	if errors.Is(err, errTooLarge) {
+		return fallback, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	title := b.documentTitle(source, fallback)
+	b.titles.put(name, info, title)
+	return title, nil
 }
 
 func headingText(node ast.Node, source []byte) string {
@@ -215,6 +345,9 @@ var mermaidScript []byte
 //go:embed assets/render-mermaid.js
 var renderMermaidScript []byte
 
+//go:embed assets/live-reload.js
+var liveReloadScript []byte
+
 func isMarkdown(name string) bool {
 	switch strings.ToLower(path.Ext(name)) {
 	case ".md", ".markdown":
@@ -244,7 +377,7 @@ func imageType(name string) string {
 }
 
 func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -258,25 +391,31 @@ func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		script = mermaidScript
 	case "/.browsemd/render-mermaid.js":
 		script = renderMermaidScript
+	case "/.browsemd/live-reload.js":
+		script = liveReloadScript
+	case "/.browsemd/version":
+		b.serveVersion(w, r)
+		return
 	}
 	if script != nil {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(script))
 		return
 	}
-	name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/")
-	if name == "" {
-		name = "."
-	}
-	if !fs.ValidPath(name) || strings.Contains(name, "\\") {
+	name, ok := requestName(r.URL.Path)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	for component := range strings.SplitSeq(name, "/") {
-		if component != "." && strings.HasPrefix(component, ".") {
-			http.NotFound(w, r)
-			return
-		}
+	// Stat before opening: opening a FIFO would block indefinitely.
+	info, err := b.root.Stat(name)
+	if err != nil {
+		b.fileError(w, r, err)
+		return
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
 	}
 	file, err := b.root.Open(name)
 	if err != nil {
@@ -284,97 +423,173 @@ func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	switch {
+	case info.IsDir():
+		b.serveDirectory(w, r, name, file)
+	case isMarkdown(name):
+		b.serveMarkdown(w, r, name, file)
+	case imageType(name) != "":
+		serveImage(w, r, imageType(name), info, file)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (b *browser) serveDirectory(w http.ResponseWriter, r *http.Request, name string, dir fs.ReadDirFile) {
+	if !strings.HasSuffix(r.URL.Path, "/") {
+		redirect := *r.URL
+		redirect.Path += "/"
+		http.Redirect(w, r, redirect.String(), http.StatusMovedPermanently)
+		return
+	}
+	version := b.fingerprint(name)
+	items, err := dir.ReadDir(-1)
 	if err != nil {
 		b.fileError(w, r, err)
 		return
 	}
-	p := page{Title: name, Parent: parentURL(name)}
-	if info.IsDir() {
-		if !strings.HasSuffix(r.URL.Path, "/") {
-			redirect := *r.URL
-			redirect.Path += "/"
-			http.Redirect(w, r, redirect.String(), http.StatusMovedPermanently)
-			return
+	p := page{Title: name, Parent: parentURL(name), IsDir: true, Version: version}
+	for _, item := range items {
+		if isHiddenName(item.Name()) {
+			continue
 		}
-		items, err := file.ReadDir(-1)
-		if err != nil {
-			b.fileError(w, r, err)
-			return
+		if item.IsDir() || isMarkdown(item.Name()) {
+			p.Entries = append(p.Entries, entry{Name: item.Name(), URL: fileURL(path.Join(name, item.Name()), item.IsDir()), Dir: item.IsDir()})
 		}
-		p.IsDir = true
-		for _, item := range items {
-			if strings.HasPrefix(item.Name(), ".") {
-				continue
-			}
-			if item.IsDir() || isMarkdown(item.Name()) {
-				p.Entries = append(p.Entries, entry{Name: item.Name(), URL: fileURL(path.Join(name, item.Name()), item.IsDir()), Dir: item.IsDir()})
-			}
-		}
-		sort.Slice(p.Entries, func(i, j int) bool {
-			a, b := p.Entries[i], p.Entries[j]
-			if a.Dir != b.Dir {
-				return a.Dir
-			}
-			return a.Name < b.Name
-		})
-	} else if !info.Mode().IsRegular() {
-		http.NotFound(w, r)
+	}
+	slices.SortFunc(p.Entries, compareEntries)
+	writePage(w, r, p)
+}
+
+func (b *browser) serveMarkdown(w http.ResponseWriter, r *http.Request, name string, file io.Reader) {
+	version := b.fingerprint(name)
+	source, err := readLimited(file)
+	if errors.Is(err, errTooLarge) {
+		http.Error(w, "Markdown file is too large", http.StatusRequestEntityTooLarge)
 		return
-	} else if isMarkdown(name) {
-		source, err := io.ReadAll(file)
-		if err != nil {
-			b.fileError(w, r, err)
-			return
-		}
-		var rendered bytes.Buffer
-		if err := b.markdown.Convert(source, &rendered); err != nil {
-			log.Printf("render %q: %v", name, err)
-			http.Error(w, "Unable to render Markdown", http.StatusInternalServerError)
-			return
-		}
-		// Goldmark's safe renderer omits raw HTML and dangerous link destinations.
-		p.Content = template.HTML(rendered.String())
-		p.Mermaid = bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
-		p.Sidebar, err = b.documentLinks(name)
-		if err != nil {
-			log.Printf("read sidebar for %q: %v", name, err)
-			http.Error(w, "Unable to read document list", http.StatusInternalServerError)
-			return
-		}
-	} else if contentType := imageType(name); contentType != "" {
-		w.Header().Set("Content-Type", contentType)
-		if contentType == "image/svg+xml" {
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; base-uri 'none'; frame-ancestors 'none'")
-		}
-		http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+	}
+	if err != nil {
+		b.fileError(w, r, err)
 		return
-	} else {
+	}
+	var rendered bytes.Buffer
+	if err := b.markdown.Convert(source, &rendered); err != nil {
+		log.Printf("render %q: %v", name, err)
+		http.Error(w, "Unable to render Markdown", http.StatusInternalServerError)
+		return
+	}
+	p := page{Title: name, Parent: parentURL(name), Version: version}
+	// Goldmark's safe renderer omits raw HTML and dangerous link destinations.
+	p.Content = template.HTML(rendered.String())
+	p.Mermaid = bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
+	p.Sidebar, err = b.documentLinks(name)
+	if err != nil {
+		log.Printf("read sidebar for %q: %v", name, err)
+		http.Error(w, "Unable to read document list", http.StatusInternalServerError)
+		return
+	}
+	writePage(w, r, p)
+}
+
+// fingerprint summarises the state of everything a page for name depends on:
+// the file itself and the Markdown files, images and subdirectories beside it.
+// It changes whenever any of them is added, removed or modified. It returns
+// "gone" if name no longer exists.
+func (b *browser) fingerprint(name string) string {
+	info, err := b.root.Stat(name)
+	if err != nil {
+		return "gone"
+	}
+	dir := name
+	if !info.IsDir() {
+		dir = path.Dir(name)
+	}
+	h := sha256.New()
+	if !info.IsDir() {
+		// A directory's own mtime also changes for hidden entries, so only
+		// files contribute their own metadata.
+		fmt.Fprintf(h, "%s|%d|%d\n", name, info.Size(), info.ModTime().UnixNano())
+	}
+	d, err := b.root.Open(dir)
+	if err != nil {
+		return "gone"
+	}
+	defer d.Close()
+	items, err := d.ReadDir(-1)
+	if err != nil {
+		return "gone"
+	}
+	slices.SortFunc(items, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	for _, item := range items {
+		n := item.Name()
+		if isHiddenName(n) || !(item.IsDir() || isMarkdown(n) || imageType(n) != "") {
+			continue
+		}
+		fi, err := b.root.Stat(path.Join(dir, n))
+		if err != nil {
+			fmt.Fprintf(h, "%s|error\n", n)
+			continue
+		}
+		fmt.Fprintf(h, "%s|%t|%d|%d\n", n, fi.IsDir(), fi.Size(), fi.ModTime().UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// serveVersion reports the fingerprint of the page identified by the "path"
+// query parameter so that open pages can detect changes and reload.
+func (b *browser) serveVersion(w http.ResponseWriter, r *http.Request) {
+	name, ok := requestName(r.URL.Query().Get("path"))
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, b.fingerprint(name))
+	}
+}
+
+func serveImage(w http.ResponseWriter, r *http.Request, contentType string, info fs.FileInfo, file io.ReadSeeker) {
+	w.Header().Set("Content-Type", contentType)
+	if contentType == "image/svg+xml" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; base-uri 'none'; frame-ancestors 'none'")
+	}
+	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+}
+
+func writePage(w http.ResponseWriter, r *http.Request, p page) {
 	var output bytes.Buffer
 	if err := pageTemplate.Execute(&output, p); err != nil {
-		log.Printf("render page %q: %v", name, err)
+		log.Printf("render page %q: %v", p.Title, err)
 		http.Error(w, "Unable to render page", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method != http.MethodHead {
-		_, err := w.Write(output.Bytes())
-		if err != nil {
-			log.Printf("write page %q: %v", name, err)
+		if _, err := w.Write(output.Bytes()); err != nil {
+			log.Printf("write page %q: %v", p.Title, err)
 		}
 	}
 }
 
+// isEscapeError reports whether err comes from os.Root refusing a path, such
+// as a symlink, that resolves outside the root. The os package has no exported
+// sentinel for this, so the message is matched.
+func isEscapeError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "path escapes from parent")
+}
+
 func (b *browser) fileError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist), isEscapeError(err):
 		http.NotFound(w, r)
-		return
+	case errors.Is(err, fs.ErrPermission):
+		log.Printf("permission denied for %q: %v", r.URL.Path, err)
+		http.NotFound(w, r)
+	default:
+		log.Printf("read %q: %v", r.URL.Path, err)
+		http.Error(w, "Unable to read file", http.StatusInternalServerError)
 	}
-	log.Printf("read %q: %v", r.URL.Path, err)
-	http.Error(w, "Unable to read file", http.StatusInternalServerError)
 }
 
 func parentURL(name string) string {
@@ -391,64 +606,7 @@ func fileURL(name string, dir bool) string {
 	return (&url.URL{Path: p}).String()
 }
 
-var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}} - browsemd</title>
-<style>
-:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.6; }
-body { max-width: 1280px; margin: 0 auto; padding: 24px; overflow-wrap: anywhere; }
-nav { display: flex; gap: 20px; padding-bottom: 16px; border-bottom: 1px solid #8885; }
-.page-view { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 32px; padding-top: 24px; }
-.sidebar { position: sticky; top: 24px; align-self: start; max-height: calc(100vh - 48px); overflow-y: auto; border-right: 1px solid #8885; padding-right: 16px; }
-.sidebar h2 { font-size: 1rem; margin-top: 0; }
-.sidebar ul { list-style: none; margin: 0; padding: 0; }
-.sidebar a { display: block; padding: 8px; border-radius: 6px; text-decoration: none; }
-.sidebar a:hover { background: #8882; }
-.sidebar a[aria-current="page"] { background: #8883; font-weight: bold; }
-.sidebar small { display: block; font-weight: normal; opacity: .75; }
-.page-view main { min-width: 0; }
-@media (max-width: 720px) {
-  .page-view { grid-template-columns: minmax(0, 1fr); gap: 24px; }
-  .sidebar { position: static; max-height: 240px; border-right: 0; border-bottom: 1px solid #8885; padding: 0 0 16px; }
-}
-a { color: light-dark(#0969da, #79b8ff); }
-h1, h2, h3 { line-height: 1.25; }
-pre { overflow-x: auto; padding: 16px; background: #8882; border-radius: 6px; }
-code { font-family: ui-monospace, monospace; background: #8882; padding: .1em .25em; }
-pre code { background: none; padding: 0; }
-img { max-width: 100%; height: auto; }
-.mermaid-diagram { overflow-x: auto; text-align: center; }
-.mermaid-diagram svg { max-width: 100%; height: auto; }
-.mermaid-error { color: light-dark(#b42318, #ffb4a9); }
-blockquote { margin-left: 0; padding-left: 16px; border-left: 4px solid #8886; }
-table { border-collapse: collapse; display: block; overflow-x: auto; }
-th, td { border: 1px solid #8886; padding: 6px 12px; }
-.files { list-style: none; padding: 0; }
-.files li { padding: 8px 0; border-bottom: 1px solid #8883; }
-</style>
-</head>
-<body>
-<nav aria-label="Navigation"><a href="/">browsemd</a><a href="{{.Parent}}">Parent directory</a></nav>
-{{if .IsDir}}
-<h1>{{.Title}}/</h1>
-<ul class="files">
-{{range .Entries}}<li><a href="{{.URL}}">{{.Name}}{{if .Dir}}/{{end}}</a></li>
-{{else}}<li>No Markdown files or subdirectories.</li>{{end}}
-</ul>
-{{else}}<div class="page-view">
-<aside class="sidebar" aria-label="Markdown files">
-<h2>Markdown files</h2>
-<ul>
-{{range .Sidebar}}<li><a href="{{.URL}}"{{if .Current}} aria-current="page"{{end}}>{{.Title}}{{if ne .Title .Name}}<small>{{.Name}}</small>{{end}}</a></li>
-{{else}}<li>No Markdown files.</li>{{end}}
-</ul>
-</aside>
-<main>{{.Content}}</main>
-</div>{{end}}
-{{if .Mermaid}}<script defer src="/.browsemd/mermaid.min.js"></script>
-<script defer src="/.browsemd/render-mermaid.js"></script>{{end}}
-</body>
-</html>`))
+//go:embed assets/page.html
+var templateFS embed.FS
+
+var pageTemplate = template.Must(template.ParseFS(templateFS, "assets/page.html"))

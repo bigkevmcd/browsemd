@@ -163,7 +163,7 @@ func TestMermaidRenderingAssets(t *testing.T) {
 		}
 	}
 	writeFile(t, dir, "plain.md", "```go\nprintln(\"hello\")\n```")
-	if strings.Contains(request(b, http.MethodGet, "/plain.md").Body.String(), `src="/.browsemd/`) {
+	if strings.Contains(request(b, http.MethodGet, "/plain.md").Body.String(), "mermaid.min.js") {
 		t.Error("Mermaid scripts loaded on a page without diagrams")
 	}
 }
@@ -173,7 +173,7 @@ func TestUnsafeMarkdownIsNotExecutable(t *testing.T) {
 	writeFile(t, dir, "unsafe.md", "<script>alert('bad')</script>\n\n<img src=x onerror=alert(1)>\n\n[bad](javascript:alert%281%29)\n\n![external](https://example.com/image.png)\n")
 	w := request(b, http.MethodGet, "/unsafe.md")
 	body := w.Body.String()
-	for _, unwanted := range []string{"<script", "onerror=", `href="javascript:`} {
+	for _, unwanted := range []string{"<script>", "onerror=", `href="javascript:`} {
 		if strings.Contains(body, unwanted) {
 			t.Errorf("unsafe output %q", unwanted)
 		}
@@ -203,6 +203,11 @@ func TestFileAccessRestrictions(t *testing.T) {
 				t.Errorf("restricted path served: %d: %s", w.Code, w.Body.String())
 			}
 		})
+	}
+	for _, target := range []string{"/escape.md", "/escape.svg"} {
+		if w := request(b, http.MethodGet, target); w.Code != http.StatusNotFound {
+			t.Errorf("%s status = %d, want 404", target, w.Code)
+		}
 	}
 	writeFile(t, dir, "inside.md", "# Inside")
 	if err := os.Symlink("inside.md", filepath.Join(dir, "alias.md")); err != nil {
@@ -318,5 +323,175 @@ func TestLocalSVGImages(t *testing.T) {
 	w = request(b, http.MethodHead, "/docs/diagram.SVG")
 	if w.Code != http.StatusOK || w.Body.Len() != 0 || !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") {
 		t.Error("SVG HEAD should return secure headers and no body")
+	}
+}
+
+func TestRequestName(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"/", ".", true},
+		{"", ".", true},
+		{"/docs/", "docs", true},
+		{"/docs/a.md", "docs/a.md", true},
+		{"/.hidden", "", false},
+		{"/docs/.hidden/a.md", "", false},
+		{"/a\\b.md", "", false},
+		{"/../a.md", "", false},
+		{"//a.md", "", false},
+	} {
+		got, ok := requestName(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("requestName(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestCaseInsensitiveOrdering(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "Zebra.md", "# Zebra")
+	writeFile(t, dir, "apple.md", "# Apple")
+	writeFile(t, dir, "Banana.md", "# Banana")
+	for _, target := range []string{"/", "/apple.md"} {
+		body := request(b, http.MethodGet, target).Body.String()
+		a, bn, z := strings.Index(body, "apple.md"), strings.Index(body, "Banana.md"), strings.Index(body, "Zebra.md")
+		if a < 0 || a > bn || bn > z {
+			t.Errorf("%s: names not in case-insensitive order (%d, %d, %d)", target, a, bn, z)
+		}
+	}
+}
+
+func TestOversizedMarkdown(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "small.md", "# Small")
+	writeFile(t, dir, "huge.md", "# Huge\n"+strings.Repeat("x", maxMarkdownSize))
+	w := request(b, http.MethodGet, "/huge.md")
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized document status = %d", w.Code)
+	}
+	w = request(b, http.MethodGet, "/small.md")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `href="/huge.md">huge.md</a>`) {
+		t.Errorf("sidebar should list oversized documents by filename: %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), ">Huge<") {
+		t.Error("oversized document should not be parsed for a title")
+	}
+}
+
+func TestSidebarTitleCache(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "a.md", "# First")
+	request(b, http.MethodGet, "/a.md")
+	if len(b.titles.entries) != 1 {
+		t.Fatalf("cache entries = %d, want 1", len(b.titles.entries))
+	}
+	// Poison the cached title: an unchanged file must be served from the cache.
+	info, err := os.Stat(filepath.Join(dir, "a.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.titles.put("a.md", info, "Cached")
+	if body := request(b, http.MethodGet, "/a.md").Body.String(); !strings.Contains(body, ">Cached<") {
+		t.Error("unchanged document title was not served from the cache")
+	}
+	// A modified file invalidates the entry.
+	writeFile(t, dir, "a.md", "# Second, longer")
+	if body := request(b, http.MethodGet, "/a.md").Body.String(); !strings.Contains(body, "Second, longer") || strings.Contains(body, ">Cached<") {
+		t.Error("modified document title was not refreshed")
+	}
+}
+
+func TestHiddenBackslashNamesNotListed(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "a\\b.md", "# Backslash")
+	writeFile(t, dir, "ok.md", "# OK")
+	for _, target := range []string{"/", "/ok.md"} {
+		if body := request(b, http.MethodGet, target).Body.String(); strings.Contains(body, "a\\b.md") {
+			t.Errorf("%s lists a backslash name", target)
+		}
+	}
+}
+
+func TestLiveReload(t *testing.T) {
+	b, dir := testBrowser(t)
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "doc.md", "# Doc")
+	writeFile(t, dir, "sub/inner.md", "# Inner")
+
+	w := request(b, http.MethodGet, "/doc.md")
+	body := w.Body.String()
+	if !strings.Contains(body, `src="/.browsemd/live-reload.js"`) || !strings.Contains(body, `<meta name="browsemd-version" content="`) {
+		t.Error("document page is missing live reload hooks")
+	}
+	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "connect-src 'self';") {
+		t.Error("CSP does not allow the version request")
+	}
+	w = request(b, http.MethodGet, "/.browsemd/live-reload.js")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/javascript; charset=utf-8" || w.Body.Len() == 0 {
+		t.Errorf("live-reload.js: %d, %v", w.Code, w.Header())
+	}
+	if !strings.Contains(request(b, http.MethodGet, "/").Body.String(), "live-reload.js") {
+		t.Error("directory page is missing live reload script")
+	}
+
+	version := func(target string) string {
+		t.Helper()
+		w := request(b, http.MethodGet, "/.browsemd/version?path="+target)
+		if w.Code != http.StatusOK {
+			t.Fatalf("version %s = %d", target, w.Code)
+		}
+		return w.Body.String()
+	}
+	// The version embedded in the page matches the version endpoint.
+	if want := version("/doc.md"); !strings.Contains(body, `content="`+want+`"`) {
+		t.Error("embedded version does not match the version endpoint")
+	}
+	initial := version("/doc.md")
+	if version("/doc.md") != initial {
+		t.Fatal("version changed without any edit")
+	}
+	for _, step := range []struct {
+		name   string
+		change func()
+	}{
+		{"edit", func() { writeFile(t, dir, "doc.md", "# Doc edited") }},
+		{"add", func() { writeFile(t, dir, "new.md", "# New") }},
+		{"image", func() { writeFile(t, dir, "pic.png", "png") }},
+		{"remove", func() { _ = os.Remove(filepath.Join(dir, "new.md")) }},
+	} {
+		before := version("/doc.md")
+		step.change()
+		if version("/doc.md") == before {
+			t.Errorf("version did not change after %s", step.name)
+		}
+	}
+	// Directory pages watch their entries, but not unrelated hidden files.
+	before := version("/sub/")
+	writeFile(t, dir, "sub/.hidden.md", "hidden")
+	if version("/sub/") != before {
+		t.Error("hidden files should not change the version")
+	}
+	writeFile(t, dir, "sub/another.md", "# Another")
+	if version("/sub/") == before {
+		t.Error("directory version did not change after adding a file")
+	}
+	// A deleted document reports a distinct state so the page reloads.
+	if err := os.Remove(filepath.Join(dir, "doc.md")); err != nil {
+		t.Fatal(err)
+	}
+	if got := version("/doc.md"); got != "gone" {
+		t.Errorf("deleted document version = %q", got)
+	}
+	for _, target := range []string{"/.secret.md", "/../x.md", "/a%5Cb.md"} {
+		if w := request(b, http.MethodGet, "/.browsemd/version?path="+target); w.Code != http.StatusNotFound {
+			t.Errorf("version %s = %d, want 404", target, w.Code)
+		}
+	}
+	if w := request(b, http.MethodPost, "/.browsemd/version?path=/"); w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST version = %d", w.Code)
 	}
 }

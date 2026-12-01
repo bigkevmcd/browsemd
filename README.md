@@ -10,7 +10,10 @@ go run . /path/to/markdown
 
 Open <http://127.0.0.1:8080> in a browser. The directory defaults to the current
 directory. Browse subdirectories and select a `.md` or `.markdown` file to render
-it. Refresh the page to see edits; no generated HTML is written to disk.
+it. Open pages refresh automatically within about a second when the document,
+or a Markdown file, image or subdirectory beside it, is added, changed or
+removed (scroll position is normally restored by the browser). Refreshing is
+paused while the tab is hidden. No generated HTML is written to disk.
 Document pages include a left-hand panel listing Markdown files in the same
 directory. Labels use each document's first H1 heading, falling back to its
 filename. The current document is highlighted; on small screens the panel
@@ -39,6 +42,9 @@ at startup. Stop with Ctrl-C.
   in Markdown destinations (for example, `notes%20today.md`).
 - SVG files are sandboxed when opened directly; scripts and external resources
   inside them are blocked.
+- Markdown files larger than 10 MiB are rejected (HTTP 413); the sidebar still
+  lists them by filename. Sidebar titles are cached until the file changes.
+- Directory listings and the sidebar sort names case-insensitively.
 - Raw HTML and unsafe link destinations are disabled. Remote images and scripts
   are blocked by the page's content security policy.
 - Only Markdown files and the listed image formats are served. Hidden paths

@@ -1,0 +1,250 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"html/template"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"testing/iotest"
+	"time"
+)
+
+func startServer(t *testing.T, dir string) (url string, cancel context.CancelFunc, result chan error) {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	result = make(chan error, 1)
+	go func() { result <- serve(ctx, root, listener) }()
+	return "http://" + listener.Addr().String(), cancel, result
+}
+
+func waitResult(t *testing.T, result chan error) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not stop")
+		return nil
+	}
+}
+
+func TestServeGracefulShutdown(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "a.md", "# Served")
+	url, cancel, result := startServer(t, dir)
+	resp, err := http.Get(url + "/a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), ">Served</h1>") {
+		t.Fatalf("unexpected response %d: %s", resp.StatusCode, body)
+	}
+	cancel()
+	if err := waitResult(t, result); err != nil {
+		t.Errorf("graceful shutdown returned %v", err)
+	}
+}
+
+func TestServeForcedShutdown(t *testing.T) {
+	old := shutdownTimeout
+	shutdownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { shutdownTimeout = old })
+	url, cancel, result := startServer(t, t.TempDir())
+	// An unfinished request keeps the connection from becoming idle.
+	conn, err := net.Dial("tcp", strings.TrimPrefix(url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := waitResult(t, result); err == nil || !strings.Contains(err.Error(), "shutdown") {
+		t.Errorf("forced shutdown error = %v", err)
+	}
+}
+
+func TestServeStopsWhenListenerFails(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- serve(context.Background(), root, listener) }()
+	time.Sleep(20 * time.Millisecond)
+	listener.Close()
+	if err := waitResult(t, result); err == nil || errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("serve error = %v, want a listener error", err)
+	}
+}
+
+func TestRunErrors(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	for name, addr := range map[string]string{"in use": occupied.Addr().String(), "invalid": "not-an-address"} {
+		if err := run(context.Background(), t.TempDir(), addr); err == nil || !strings.Contains(err.Error(), "listen") {
+			t.Errorf("%s: error = %v", name, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := run(ctx, t.TempDir(), "127.0.0.1:0"); err != nil {
+		t.Errorf("run with cancelled context = %v", err)
+	}
+}
+
+func TestImageType(t *testing.T) {
+	for name, want := range map[string]string{
+		"a.png": "image/png", "a.JPG": "image/jpeg", "a.jpeg": "image/jpeg", "a.gif": "image/gif",
+		"a.webp": "image/webp", "a.avif": "image/avif", "a.ico": "image/x-icon", "a.svg": "image/svg+xml",
+		"a.txt": "", "png": "",
+	} {
+		if got := imageType(name); got != want {
+			t.Errorf("imageType(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestCompareNamesAndEntries(t *testing.T) {
+	if compareNames("a.md", "B.md") >= 0 || compareNames("B.md", "a.md") <= 0 {
+		t.Error("names should compare case-insensitively")
+	}
+	if compareNames("A.md", "a.md") >= 0 || compareNames("a.md", "a.md") != 0 {
+		t.Error("equal-folding names should fall back to byte order")
+	}
+	dir, file := entry{Name: "z", Dir: true}, entry{Name: "a"}
+	if compareEntries(dir, file) >= 0 || compareEntries(file, dir) <= 0 {
+		t.Error("directories should sort before files")
+	}
+	if compareEntries(entry{Name: "b"}, entry{Name: "A"}) <= 0 {
+		t.Error("entries of the same kind should sort by name")
+	}
+}
+
+func TestDocumentTitles(t *testing.T) {
+	b, _ := testBrowser(t)
+	for _, tc := range []struct{ name, source, want string }{
+		{"plain", "# Title", "Title"},
+		{"code span", "# Use `go test` now", "Use go test now"},
+		{"emphasis and link", "# A *b* [c](d.md)", "A b c"},
+		{"entity and escape", "# R&amp;D \\* done", "R&D * done"},
+		{"soft break", "Line one\nline two\n========", "Line one line two"},
+		{"hard break", "Line one  \nline two\n========", "Line one line two"},
+		{"autolink", "# See <https://example.com/x>", "See https://example.com/x"},
+		{"bare link", "# See https://example.com/y", "See https://example.com/y"},
+		{"no h1", "## Sub", "fallback.md"},
+		{"empty first h1 stops the search", "#\n\n# Later", "fallback.md"},
+	} {
+		if got := b.documentTitle([]byte(tc.source), "fallback.md"); got != tc.want {
+			t.Errorf("%s: title = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestReadLimitedErrors(t *testing.T) {
+	boom := errors.New("boom")
+	if _, err := readLimited(iotest.ErrReader(boom)); !errors.Is(err, boom) {
+		t.Errorf("read error = %v", err)
+	}
+	if _, err := readLimited(strings.NewReader(strings.Repeat("x", maxMarkdownSize+1))); !errors.Is(err, errTooLarge) {
+		t.Errorf("oversized error = %v", err)
+	}
+	if data, err := readLimited(strings.NewReader(strings.Repeat("x", maxMarkdownSize))); err != nil || len(data) != maxMarkdownSize {
+		t.Errorf("exact-limit read = %d bytes, %v", len(data), err)
+	}
+}
+
+func TestFileErrorStatuses(t *testing.T) {
+	b, _ := testBrowser(t)
+	for name, tc := range map[string]struct {
+		err  error
+		want int
+	}{
+		"missing":    {os.ErrNotExist, http.StatusNotFound},
+		"permission": {os.ErrPermission, http.StatusNotFound},
+		"other":      {errors.New("boom"), http.StatusInternalServerError},
+	} {
+		w := httptest.NewRecorder()
+		b.fileError(w, httptest.NewRequest(http.MethodGet, "/x.md", nil), tc.err)
+		if w.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d", name, w.Code, tc.want)
+		}
+	}
+}
+
+func TestServeMarkdownFailures(t *testing.T) {
+	b, _ := testBrowser(t)
+	req := httptest.NewRequest(http.MethodGet, "/x.md", nil)
+	w := httptest.NewRecorder()
+	b.serveMarkdown(w, req, "x.md", iotest.ErrReader(errors.New("boom")))
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("read failure status = %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	b.serveMarkdown(w, req, "missing/x.md", strings.NewReader("# x"))
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "document list") {
+		t.Errorf("sidebar failure = %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := b.documentLinks("missing/x.md"); err == nil {
+		t.Error("documentLinks should fail for a missing directory")
+	}
+	if _, err := b.titleFor("missing.md", "missing.md"); err == nil {
+		t.Error("titleFor should fail for a missing file")
+	}
+}
+
+type failingWriter struct{ header http.Header }
+
+func (f *failingWriter) Header() http.Header        { return f.header }
+func (f *failingWriter) Write([]byte) (int, error)  { return 0, errors.New("closed") }
+func (f *failingWriter) WriteHeader(statusCode int) {}
+
+func TestWritePageFailures(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	// A failed response write is logged, not fatal.
+	writePage(&failingWriter{header: http.Header{}}, r, page{Title: "x"})
+
+	old := pageTemplate
+	pageTemplate = template.Must(template.New("page").Parse("{{.Missing}}"))
+	t.Cleanup(func() { pageTemplate = old })
+	w := httptest.NewRecorder()
+	writePage(w, r, page{Title: "x"})
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("template failure status = %d", w.Code)
+	}
+}
+
+func TestFingerprintOfMissingPath(t *testing.T) {
+	b, _ := testBrowser(t)
+	if got := b.fingerprint("missing/x.md"); got != "gone" {
+		t.Errorf("fingerprint = %q", got)
+	}
+}
