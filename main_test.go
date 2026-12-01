@@ -231,6 +231,70 @@ func TestLocalImages(t *testing.T) {
 	}
 }
 
+func TestDocumentSidebar(t *testing.T) {
+	b, dir := testBrowser(t)
+	for _, name := range []string{"docs", "docs/nested", "docs/folder.md"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, dir, "root.md", "# Root document")
+	writeFile(t, dir, "docs/current.md", "# Current document")
+	writeFile(t, dir, "docs/guide #&.MD", "## Not the title\n\n```\n# Not a heading\n```\n\n# A *formatted* [guide](next.md) &amp; `code` ###\n\n# Later heading")
+	writeFile(t, dir, "docs/untitled.markdown", "## No H1")
+	writeFile(t, dir, "docs/setext.md", "Setext title\n============\n")
+	writeFile(t, dir, "docs/empty.md", "#\n\n# Later")
+	writeFile(t, dir, "docs/.hidden.md", "# Hidden")
+	writeFile(t, dir, "docs/private.txt", "# Private")
+	writeFile(t, dir, "docs/nested/deeper.md", "# Deeper")
+	writeFile(t, dir, "docs/unsafe.md", `# <img src=x onerror=alert(1)> &lt;script&gt;`)
+	outside := t.TempDir()
+	writeFile(t, outside, "secret.md", "# Outside secret")
+	if err := os.Symlink(filepath.Join(outside, "secret.md"), filepath.Join(dir, "docs/escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("untitled.markdown", filepath.Join(dir, "docs/alias.md")); err != nil {
+		t.Fatal(err)
+	}
+	w := request(b, http.MethodGet, "/docs/current.md")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`<aside class="sidebar" aria-label="Markdown files">`,
+		`href="/docs/current.md" aria-current="page">Current document`,
+		`href="/docs/guide%20%23&amp;.MD">A formatted guide &amp; code`,
+		`href="/docs/untitled.markdown">untitled.markdown</a>`,
+		`href="/docs/setext.md">Setext title`,
+		`href="/docs/empty.md">empty.md</a>`,
+		`href="/docs/alias.md">alias.md</a>`,
+		`href="/docs/unsafe.md">&lt;script&gt;`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing sidebar output %q", want)
+		}
+	}
+	for _, unwanted := range []string{"root.md", "deeper.md", ".hidden.md", "private.txt", "escape.md", "Outside secret", "folder.md", "<img src=x"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("sidebar contains %q", unwanted)
+		}
+	}
+	if strings.Count(body, ` aria-current="page"`) != 1 {
+		t.Error("only the current document should be highlighted")
+	}
+	if strings.Index(body, `href="/docs/current.md"`) > strings.Index(body, `href="/docs/guide`) {
+		t.Error("sidebar should be sorted by filename")
+	}
+	writeFile(t, dir, "docs/untitled.markdown", "# New title")
+	writeFile(t, dir, "docs/new.md", "# New file")
+	body = request(b, http.MethodGet, "/docs/current.md").Body.String()
+	for _, want := range []string{`href="/docs/untitled.markdown">New title`, `href="/docs/new.md">New file`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("sidebar did not refresh: missing %q", want)
+		}
+	}
+}
 func TestLocalSVGImages(t *testing.T) {
 	b, dir := testBrowser(t)
 	if err := os.Mkdir(filepath.Join(dir, "docs"), 0700); err != nil {

@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"html"
 	"html/template"
 	"io"
 	"io/fs"
@@ -23,8 +24,11 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 func main() {
@@ -118,6 +122,91 @@ type page struct {
 	Entries []entry
 	Content template.HTML
 	Mermaid bool
+	Sidebar []documentLink
+}
+
+type documentLink struct {
+	Title   string
+	Name    string
+	URL     string
+	Current bool
+}
+
+func (b *browser) documentLinks(current string) ([]documentLink, error) {
+	dir := path.Dir(current)
+	file, err := b.root.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	items, err := file.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Name() < items[j].Name() })
+	var links []documentLink
+	for _, item := range items {
+		if item.IsDir() || strings.HasPrefix(item.Name(), ".") || strings.Contains(item.Name(), "\\") || !isMarkdown(item.Name()) {
+			continue
+		}
+		name := path.Join(dir, item.Name())
+		source, err := b.readMarkdown(name)
+		if err != nil {
+			log.Printf("read sidebar document %q: %v", name, err)
+			continue
+		}
+		title := item.Name()
+		document := b.markdown.Parser().Parse(text.NewReader(source))
+		_ = ast.Walk(document, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+			if heading, ok := node.(*ast.Heading); entering && ok && heading.Level == 1 {
+				if value := strings.Join(strings.Fields(headingText(heading, source)), " "); value != "" {
+					title = value
+				}
+				return ast.WalkStop, nil
+			}
+			return ast.WalkContinue, nil
+		})
+		links = append(links, documentLink{Title: title, Name: item.Name(), URL: fileURL(name, false), Current: name == current})
+	}
+	return links, nil
+}
+
+func (b *browser) readMarkdown(name string) ([]byte, error) {
+	file, err := b.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", name)
+	}
+	return io.ReadAll(file)
+}
+
+func headingText(node ast.Node, source []byte) string {
+	var value strings.Builder
+	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+		switch n := child.(type) {
+		case *ast.Text:
+			value.WriteString(html.UnescapeString(string(util.UnescapePunctuations(n.Value(source)))))
+			if n.SoftLineBreak() || n.HardLineBreak() {
+				value.WriteByte(' ')
+			}
+		case *ast.String:
+			value.Write(n.Value)
+		case *ast.CodeSpan:
+			value.Write(n.Text(source))
+		case *ast.AutoLink:
+			value.Write(n.Label(source))
+		default:
+			value.WriteString(headingText(child, source))
+		}
+	}
+	return value.String()
 }
 
 //go:embed assets/mermaid.min.js
@@ -183,7 +272,7 @@ func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	for _, component := range strings.Split(name, "/") {
+	for component := range strings.SplitSeq(name, "/") {
 		if component != "." && strings.HasPrefix(component, ".") {
 			http.NotFound(w, r)
 			return
@@ -247,6 +336,12 @@ func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Goldmark's safe renderer omits raw HTML and dangerous link destinations.
 		p.Content = template.HTML(rendered.String())
 		p.Mermaid = bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
+		p.Sidebar, err = b.documentLinks(name)
+		if err != nil {
+			log.Printf("read sidebar for %q: %v", name, err)
+			http.Error(w, "Unable to read document list", http.StatusInternalServerError)
+			return
+		}
 	} else if contentType := imageType(name); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 		if contentType == "image/svg+xml" {
@@ -304,8 +399,21 @@ var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
 <title>{{.Title}} - browsemd</title>
 <style>
 :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.6; }
-body { max-width: 960px; margin: 0 auto; padding: 24px; overflow-wrap: anywhere; }
+body { max-width: 1280px; margin: 0 auto; padding: 24px; overflow-wrap: anywhere; }
 nav { display: flex; gap: 20px; padding-bottom: 16px; border-bottom: 1px solid #8885; }
+.page-view { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 32px; padding-top: 24px; }
+.sidebar { position: sticky; top: 24px; align-self: start; max-height: calc(100vh - 48px); overflow-y: auto; border-right: 1px solid #8885; padding-right: 16px; }
+.sidebar h2 { font-size: 1rem; margin-top: 0; }
+.sidebar ul { list-style: none; margin: 0; padding: 0; }
+.sidebar a { display: block; padding: 8px; border-radius: 6px; text-decoration: none; }
+.sidebar a:hover { background: #8882; }
+.sidebar a[aria-current="page"] { background: #8883; font-weight: bold; }
+.sidebar small { display: block; font-weight: normal; opacity: .75; }
+.page-view main { min-width: 0; }
+@media (max-width: 720px) {
+  .page-view { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .sidebar { position: static; max-height: 240px; border-right: 0; border-bottom: 1px solid #8885; padding: 0 0 16px; }
+}
 a { color: light-dark(#0969da, #79b8ff); }
 h1, h2, h3 { line-height: 1.25; }
 pre { overflow-x: auto; padding: 16px; background: #8882; border-radius: 6px; }
@@ -330,7 +438,16 @@ th, td { border: 1px solid #8886; padding: 6px 12px; }
 {{range .Entries}}<li><a href="{{.URL}}">{{.Name}}{{if .Dir}}/{{end}}</a></li>
 {{else}}<li>No Markdown files or subdirectories.</li>{{end}}
 </ul>
-{{else}}<main>{{.Content}}</main>{{end}}
+{{else}}<div class="page-view">
+<aside class="sidebar" aria-label="Markdown files">
+<h2>Markdown files</h2>
+<ul>
+{{range .Sidebar}}<li><a href="{{.URL}}"{{if .Current}} aria-current="page"{{end}}>{{.Title}}{{if ne .Title .Name}}<small>{{.Name}}</small>{{end}}</a></li>
+{{else}}<li>No Markdown files.</li>{{end}}
+</ul>
+</aside>
+<main>{{.Content}}</main>
+</div>{{end}}
 {{if .Mermaid}}<script defer src="/.browsemd/mermaid.min.js"></script>
 <script defer src="/.browsemd/render-mermaid.js"></script>{{end}}
 </body>

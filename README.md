@@ -11,6 +11,10 @@ go run . /path/to/markdown
 Open <http://127.0.0.1:8080> in a browser. The directory defaults to the current
 directory. Browse subdirectories and select a `.md` or `.markdown` file to render
 it. Refresh the page to see edits; no generated HTML is written to disk.
+Document pages include a left-hand panel listing Markdown files in the same
+directory. Labels use each document's first H1 heading, falling back to its
+filename. The current document is highlighted; on small screens the panel
+appears above the content.
 
 ```sh
 go build -o browsemd .
