@@ -29,6 +29,19 @@ before or after the directory argument. Use `--help` for usage or
 `--addr 127.0.0.1:0` to let the OS choose a free port; the actual URL is printed
 at startup. Stop with Ctrl-C.
 
+## Static export
+
+```sh
+browsemd --export ./site /path/to/markdown
+```
+
+Writes a static copy of what the browser shows, ready to publish: each directory
+becomes `index.html`, each Markdown file becomes `.html` (relative links between
+Markdown files are rewritten to match), and images are copied. All links are
+relative, so the site works under any path. Live reload is omitted; Mermaid
+scripts are copied to `_browsemd/` when a diagram is used. The output directory
+must be outside the source directory.
+
 ## Rendering and file access
 
 - Supports GitHub-flavored Markdown: tables, task lists, strikethrough, and

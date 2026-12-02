@@ -1,0 +1,126 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func testExport(t *testing.T, files map[string]string) (out string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	out = filepath.Join(t.TempDir(), "site")
+	if err := exportSite(root, out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func readOut(t *testing.T, out, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(out, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func assertContains(t *testing.T, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestExportRendersMarkdownToHTML(t *testing.T) {
+	out := testExport(t, map[string]string{"readme.md": "# Hello\n\nworld"})
+	assertContains(t, readOut(t, out, "readme.html"), "<h1 id=\"hello\">Hello</h1>")
+}
+
+func TestExportHasNoLiveReload(t *testing.T) {
+	out := testExport(t, map[string]string{"readme.md": "# Hello"})
+	page := readOut(t, out, "readme.html")
+	if strings.Contains(page, "live-reload") || strings.Contains(page, "browsemd-version") {
+		t.Errorf("static page contains live reload:\n%s", page)
+	}
+}
+
+func TestExportRewritesMarkdownLinks(t *testing.T) {
+	out := testExport(t, map[string]string{
+		"a.md": "[b](b.md) [c](sub/c.markdown#top) [ext](https://x.org/y.md) [frag](#here)",
+		"b.md": "b",
+	})
+	assertContains(t, readOut(t, out, "a.html"),
+		`href="b.html"`, `href="sub/c.html#top"`, `href="https://x.org/y.md"`, `href="#here"`)
+}
+
+func TestExportSidebarAndNavigationAreRelative(t *testing.T) {
+	out := testExport(t, map[string]string{"sub/a.md": "# A", "sub/b.md": "# B"})
+	page := readOut(t, out, "sub/a.html")
+	assertContains(t, page, `href="b.html"`, `href="../index.html"`)
+	if strings.Contains(page, `href="/`) {
+		t.Errorf("page has root-absolute link:\n%s", page)
+	}
+}
+
+func TestExportDirectoryIndexes(t *testing.T) {
+	out := testExport(t, map[string]string{"top.md": "x", "sub/in.md": "y", ".hidden/h.md": "z", "notes.txt": "n"})
+	assertContains(t, readOut(t, out, "index.html"), `href="top.html"`, `href="sub/index.html"`)
+	assertContains(t, readOut(t, out, "sub/index.html"), `href="in.html"`)
+	if strings.Contains(readOut(t, out, "index.html"), "hidden") {
+		t.Error("hidden directory listed")
+	}
+	for _, name := range []string{".hidden", "notes.txt"} {
+		if _, err := os.Stat(filepath.Join(out, name)); err == nil {
+			t.Errorf("%s exported", name)
+		}
+	}
+}
+
+func TestExportCopiesImages(t *testing.T) {
+	out := testExport(t, map[string]string{"img/p.png": "PNG", "a.md": "![p](img/p.png)"})
+	if got := readOut(t, out, "img/p.png"); got != "PNG" {
+		t.Errorf("image = %q", got)
+	}
+}
+
+func TestExportMermaidAssets(t *testing.T) {
+	out := testExport(t, map[string]string{"d/a.md": "```mermaid\ngraph TD; A-->B\n```"})
+	assertContains(t, readOut(t, out, "d/a.html"), `src="../_browsemd/mermaid.min.js"`, `src="../_browsemd/render-mermaid.js"`)
+	readOut(t, out, "_browsemd/mermaid.min.js")
+	readOut(t, out, "_browsemd/render-mermaid.js")
+}
+
+func TestExportRejectsOutputInsideSource(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := exportSite(root, filepath.Join(dir, "site")); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestTablesDoNotWrapCellsAnywhere(t *testing.T) {
+	out := testExport(t, map[string]string{"a.md": "|a|b|\n|-|-|\n|x|y|"})
+	assertContains(t, readOut(t, out, "a.html"), "width: max-content", "th, td {", "overflow-wrap: normal")
+}

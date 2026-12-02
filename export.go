@@ -1,0 +1,231 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/text"
+)
+
+// staticAssetsDir holds the bundled scripts in an exported site. It avoids a
+// leading dot because many static hosts ignore dot-directories.
+const staticAssetsDir = "_browsemd"
+
+func runExport(dir, out string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open directory: %w", err)
+	}
+	defer root.Close()
+	if err := exportSite(root, out); err != nil {
+		return err
+	}
+	log.Printf("Exported %s to %s", root.Name(), out)
+	return nil
+}
+
+// exportSite renders everything browsemd would serve from root into out as
+// static files: directories become index.html, Markdown files become .html,
+// and images are copied. All links are relative so the site can be hosted
+// under any path.
+func exportSite(root *os.Root, out string) error {
+	src, err := filepath.Abs(root.Name())
+	if err != nil {
+		return err
+	}
+	dst, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(src, dst); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("output directory must not be inside the source directory")
+	}
+	e := &exporter{
+		browser: &browser{root: root, markdown: newMarkdown(true), static: true},
+		out:     dst,
+	}
+	if err := e.dir("."); err != nil {
+		return err
+	}
+	if e.mermaid {
+		for name, data := range map[string][]byte{"mermaid.min.js": mermaidScript, "render-mermaid.js": renderMermaidScript} {
+			if err := e.write(path.Join(staticAssetsDir, name), data); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+type exporter struct {
+	*browser
+	out     string
+	mermaid bool
+}
+
+func (e *exporter) write(name string, data []byte) error {
+	target := filepath.Join(e.out, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, data, 0o644)
+}
+
+func (e *exporter) page(name string, p page) error {
+	var buf bytes.Buffer
+	if err := pageTemplate.Execute(&buf, p); err != nil {
+		return fmt.Errorf("render page %q: %w", name, err)
+	}
+	return e.write(name, buf.Bytes())
+}
+
+func (e *exporter) dir(name string) error {
+	d, err := e.root.Open(name)
+	if err != nil {
+		return err
+	}
+	items, err := d.ReadDir(-1)
+	d.Close()
+	if err != nil {
+		return err
+	}
+	if err := e.page(path.Join(name, "index.html"), e.directoryPage(name, items)); err != nil {
+		return err
+	}
+	for _, item := range items {
+		child := path.Join(name, item.Name())
+		if isHiddenName(item.Name()) {
+			continue
+		}
+		switch {
+		case item.IsDir():
+			err = e.dir(child)
+		case isMarkdown(item.Name()):
+			err = e.markdownFile(child)
+		case imageType(item.Name()) != "":
+			err = e.image(child)
+		}
+		if isEscapeError(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// regularSource reads name if it is a regular file within the size limit.
+// ok is false when the file should be skipped.
+func (e *exporter) regularSource(name string) (data []byte, ok bool, err error) {
+	info, err := e.root.Stat(name)
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, nil
+	}
+	f, err := e.root.Open(name)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	data, err = readLimited(f)
+	if errors.Is(err, errTooLarge) {
+		log.Printf("skipping %q: %v", name, err)
+		return nil, false, nil
+	}
+	return data, err == nil, err
+}
+
+func (e *exporter) markdownFile(name string) error {
+	source, ok, err := e.regularSource(name)
+	if err != nil || !ok {
+		return err
+	}
+	p, err := e.markdownPage(name, source)
+	if err != nil {
+		return fmt.Errorf("render %q: %w", name, err)
+	}
+	e.mermaid = e.mermaid || p.Mermaid
+	return e.page(staticName(name), p)
+}
+
+func (e *exporter) image(name string) error {
+	info, err := e.root.Stat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	f, err := e.root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	return e.write(name, data)
+}
+
+// staticName maps a Markdown path to its exported HTML path.
+func staticName(name string) string {
+	return strings.TrimSuffix(name, path.Ext(name)) + ".html"
+}
+
+// staticURL is the relative link to a sibling entry in an exported site.
+func staticURL(name string, dir bool) string {
+	if dir {
+		return (&url.URL{Path: name + "/index.html"}).String()
+	}
+	if isMarkdown(name) {
+		name = staticName(name)
+	}
+	return (&url.URL{Path: name}).String()
+}
+
+// relativeRoot returns the "../" prefix leading from name's page to the site
+// root. A directory's page is its index.html, so it is one level deeper than
+// a file with the same path.
+func relativeRoot(name string, dir bool) string {
+	depth := strings.Count(name, "/")
+	if dir && name != "." {
+		depth++
+	}
+	return strings.Repeat("../", depth)
+}
+
+// linkRewriter points relative Markdown links at the exported .html files.
+type linkRewriter struct{}
+
+func (linkRewriter) Transform(doc *ast.Document, reader text.Reader, pc parser.Context) {
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if link, ok := n.(*ast.Link); ok && entering {
+			link.Destination = rewriteLink(link.Destination)
+		}
+		return ast.WalkContinue, nil
+	})
+}
+
+func rewriteLink(dest []byte) []byte {
+	u, err := url.Parse(string(dest))
+	if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" || strings.HasPrefix(u.Path, "/") || !isMarkdown(u.Path) {
+		return dest
+	}
+	u.Path = staticName(u.Path)
+	u.RawPath = ""
+	return []byte(u.String())
+}

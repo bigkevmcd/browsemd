@@ -42,7 +42,7 @@ func main() {
 }
 
 func newCommand() *cobra.Command {
-	var addr string
+	var addr, export string
 	cmd := &cobra.Command{
 		Use:           "browsemd [directory]",
 		Short:         "Browse and render a directory of Markdown files",
@@ -54,12 +54,16 @@ func newCommand() *cobra.Command {
 			if len(args) == 1 {
 				dir = args[0]
 			}
+			if export != "" {
+				return runExport(dir, export)
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return run(ctx, dir, addr)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
+	cmd.Flags().StringVar(&export, "export", "", "write a static HTML site to this directory instead of serving")
 	return cmd
 }
 
@@ -113,19 +117,27 @@ type browser struct {
 	root     *os.Root
 	markdown goldmark.Markdown
 	titles   titleCache
+	static   bool
 }
 
 func newBrowser(root *os.Root) *browser {
-	return &browser{
-		root: root,
-		markdown: goldmark.New(
-			goldmark.WithExtensions(extension.GFM, highlighting.NewHighlighting(
-				highlighting.WithFormatOptions(chromahtml.WithClasses(true), chromahtml.PreventSurroundingPre(true)),
-				highlighting.WithWrapperRenderer(codeBlockWrapper),
-			)),
-			goldmark.WithParserOptions(parser.WithAutoHeadingID()),
-		),
+	return &browser{root: root, markdown: newMarkdown(false)}
+}
+
+// newMarkdown builds the renderer. When static, relative links to Markdown
+// files are rewritten to point at the exported .html files.
+func newMarkdown(static bool) goldmark.Markdown {
+	parserOptions := []parser.Option{parser.WithAutoHeadingID()}
+	if static {
+		parserOptions = append(parserOptions, parser.WithASTTransformers(util.Prioritized(linkRewriter{}, 100)))
 	}
+	return goldmark.New(
+		goldmark.WithExtensions(extension.GFM, highlighting.NewHighlighting(
+			highlighting.WithFormatOptions(chromahtml.WithClasses(true), chromahtml.PreventSurroundingPre(true)),
+			highlighting.WithWrapperRenderer(codeBlockWrapper),
+		)),
+		goldmark.WithParserOptions(parserOptions...),
+	)
 }
 
 func codeBlockWrapper(w util.BufWriter, ctx highlighting.CodeBlockContext, entering bool) {
@@ -173,6 +185,9 @@ type page struct {
 	Mermaid bool
 	Sidebar []documentLink
 	Version string
+	Static  bool
+	Home    string
+	Assets  string
 }
 
 type documentLink struct {
@@ -186,6 +201,8 @@ type documentLink struct {
 const maxMarkdownSize = 10 << 20
 
 var errTooLarge = errors.New("file too large")
+
+var errSidebar = errors.New("read sidebar")
 
 type cachedTitle struct {
 	modTime time.Time
@@ -318,7 +335,7 @@ func (b *browser) documentLinks(current string) ([]documentLink, error) {
 			log.Printf("read sidebar document %q: %v", name, err)
 			continue
 		}
-		links = append(links, documentLink{Title: title, Name: item.Name(), URL: fileURL(name, false), Current: name == current})
+		links = append(links, documentLink{Title: title, Name: item.Name(), URL: b.documentURL(item.Name(), name), Current: name == current})
 	}
 	return links, nil
 }
@@ -488,17 +505,41 @@ func (b *browser) serveDirectory(w http.ResponseWriter, r *http.Request, name st
 		b.fileError(w, r, err)
 		return
 	}
-	p := page{Title: name, Parent: parentURL(name), IsDir: true, Version: version}
+	p := b.directoryPage(name, items)
+	p.Version = version
+	writePage(w, r, p)
+}
+
+func (b *browser) directoryPage(name string, items []fs.DirEntry) page {
+	p := page{Title: name, Parent: parentURL(name), IsDir: true, Home: "/", Assets: "/.browsemd/"}
+	if b.static {
+		p = page{Title: name, Parent: "../index.html", IsDir: true, Static: true, Home: relativeRoot(name, true) + "index.html", Assets: relativeRoot(name, true) + staticAssetsDir + "/"}
+		if name == "." {
+			p.Parent = "index.html"
+		}
+	}
 	for _, item := range items {
 		if isHiddenName(item.Name()) {
 			continue
 		}
 		if item.IsDir() || isMarkdown(item.Name()) {
-			p.Entries = append(p.Entries, entry{Name: item.Name(), URL: fileURL(path.Join(name, item.Name()), item.IsDir()), Dir: item.IsDir()})
+			u := fileURL(path.Join(name, item.Name()), item.IsDir())
+			if b.static {
+				u = staticURL(item.Name(), item.IsDir())
+			}
+			p.Entries = append(p.Entries, entry{Name: item.Name(), URL: u, Dir: item.IsDir()})
 		}
 	}
 	slices.SortFunc(p.Entries, compareEntries)
-	writePage(w, r, p)
+	return p
+}
+
+// documentURL is the sidebar link from the document current to sibling file.
+func (b *browser) documentURL(file, current string) string {
+	if b.static {
+		return staticURL(file, false)
+	}
+	return fileURL(current, false)
 }
 
 func (b *browser) serveMarkdown(w http.ResponseWriter, r *http.Request, name string, file io.Reader) {
@@ -512,23 +553,42 @@ func (b *browser) serveMarkdown(w http.ResponseWriter, r *http.Request, name str
 		b.fileError(w, r, err)
 		return
 	}
-	var rendered bytes.Buffer
-	if err := b.markdown.Convert(source, &rendered); err != nil {
-		log.Printf("render %q: %v", name, err)
-		http.Error(w, "Unable to render Markdown", http.StatusInternalServerError)
-		return
-	}
-	p := page{Title: name, Parent: parentURL(name), Version: version}
-	// Goldmark's safe renderer omits raw HTML and dangerous link destinations.
-	p.Content = template.HTML(rendered.String())
-	p.Mermaid = bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
-	p.Sidebar, err = b.documentLinks(name)
-	if err != nil {
+	p, err := b.markdownPage(name, source)
+	if errors.Is(err, errSidebar) {
 		log.Printf("read sidebar for %q: %v", name, err)
 		http.Error(w, "Unable to read document list", http.StatusInternalServerError)
 		return
 	}
+	if err != nil {
+		log.Printf("render %q: %v", name, err)
+		http.Error(w, "Unable to render Markdown", http.StatusInternalServerError)
+		return
+	}
+	p.Version = version
 	writePage(w, r, p)
+}
+
+func (b *browser) markdownPage(name string, source []byte) (page, error) {
+	var rendered bytes.Buffer
+	if err := b.markdown.Convert(source, &rendered); err != nil {
+		return page{}, err
+	}
+	p := page{Title: name, Parent: parentURL(name), Home: "/", Assets: "/.browsemd/"}
+	if b.static {
+		p.Parent = "index.html"
+		p.Static = true
+		p.Home = relativeRoot(name, false) + "index.html"
+		p.Assets = relativeRoot(name, false) + staticAssetsDir + "/"
+	}
+	// Goldmark's safe renderer omits raw HTML and dangerous link destinations.
+	p.Content = template.HTML(rendered.String())
+	p.Mermaid = bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
+	var err error
+	p.Sidebar, err = b.documentLinks(name)
+	if err != nil {
+		return page{}, fmt.Errorf("%w: %w", errSidebar, err)
+	}
+	return p, nil
 }
 
 // fingerprint summarises the state of everything a page for name depends on:

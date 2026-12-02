@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} - browsemd</title>
-<meta name="browsemd-version" content="{{.Version}}">
+{{if not .Static}}<meta name="browsemd-version" content="{{.Version}}">{{end}}
 <style>
 :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.6; }
 body { max-width: 1280px; margin: 0 auto; padding: 24px; overflow-wrap: anywhere; }
@@ -32,15 +32,15 @@ img { max-width: 100%; height: auto; }
 .mermaid-diagram svg { max-width: 100%; height: auto; }
 .mermaid-error { color: light-dark(#b42318, #ffb4a9); }
 blockquote { margin-left: 0; padding-left: 16px; border-left: 4px solid #8886; }
-table { border-collapse: collapse; display: block; overflow-x: auto; }
-th, td { border: 1px solid #8886; padding: 6px 12px; }
+table { border-collapse: collapse; display: block; width: max-content; max-width: 100%; overflow-x: auto; }
+th, td { border: 1px solid #8886; padding: 6px 12px; overflow-wrap: normal; }
 .files { list-style: none; padding: 0; }
 .files li { padding: 8px 0; border-bottom: 1px solid #8883; }
 {{syntaxCSS}}
 </style>
 </head>
 <body>
-<nav aria-label="Navigation"><a href="/">browsemd</a><a href="{{.Parent}}">Parent directory</a></nav>
+<nav aria-label="Navigation"><a href="{{.Home}}">browsemd</a><a href="{{.Parent}}">Parent directory</a></nav>
 {{if .IsDir}}
 <h1>{{.Title}}/</h1>
 <ul class="files">
@@ -57,8 +57,8 @@ th, td { border: 1px solid #8886; padding: 6px 12px; }
 </aside>
 <main>{{.Content}}</main>
 </div>{{end}}
-<script defer src="/.browsemd/live-reload.js"></script>
-{{if .Mermaid}}<script defer src="/.browsemd/mermaid.min.js"></script>
-<script defer src="/.browsemd/render-mermaid.js"></script>{{end}}
+{{if not .Static}}<script defer src="/.browsemd/live-reload.js"></script>
+{{end}}{{if .Mermaid}}<script defer src="{{.Assets}}mermaid.min.js"></script>
+<script defer src="{{.Assets}}render-mermaid.js"></script>{{end}}
 </body>
 </html>
