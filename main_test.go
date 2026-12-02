@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCommandHelpAndErrors(t *testing.T) {
@@ -127,6 +132,30 @@ func TestMarkdownRenderingAndRefresh(t *testing.T) {
 	w = request(b, http.MethodHead, "/readme.md")
 	if w.Code != http.StatusOK || w.Body.Len() != 0 {
 		t.Errorf("HEAD = %d, body length %d", w.Code, w.Body.Len())
+	}
+}
+
+func TestSyntaxHighlighting(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "code.md", "```python\ndef hello():\n    return \"<script>alert(1)</script>\"\n```\n\n```javascript\nconst answer = 42;\n```\n\n```unknown-language\nplain <text>\n```\n\n```mermaid\ngraph TD\nA --> B\n```\n")
+	w := request(b, http.MethodGet, "/code.md")
+	body := w.Body.String()
+	for _, want := range []string{
+		`<pre class="chroma"><code class="language-python">`,
+		`<pre class="chroma"><code class="language-javascript">`,
+		`<span class="k">def</span>`,
+		`<span class="kr">const</span>`,
+		`<pre><code class="language-unknown-language">plain &lt;text&gt;`,
+		`<pre><code class="language-mermaid">graph TD`,
+		`src="/.browsemd/render-mermaid.js"`,
+		`@media (prefers-color-scheme: dark)`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing highlighted output %q", want)
+		}
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Error("highlighting did not escape code")
 	}
 }
 
@@ -414,6 +443,72 @@ func TestHiddenBackslashNamesNotListed(t *testing.T) {
 	}
 }
 
+func TestLiveReloadEvents(t *testing.T) {
+	b, dir := testBrowser(t)
+	name := "notes #1 & 100%.md"
+	writeFile(t, dir, name, "# Initial")
+	server := httptest.NewServer(b)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/.browsemd/events?path="+url.QueryEscape("/"+name), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("unexpected stream response: %d, %v", response.StatusCode, response.Header)
+	}
+	reader := bufio.NewReader(response.Body)
+	initial := "event: version\ndata: " + b.fingerprint(name) + "\n\n"
+	data := make([]byte, len(initial))
+	if _, err := io.ReadFull(reader, data); err != nil || string(data) != initial {
+		t.Fatalf("initial event = %q, error = %v", data, err)
+	}
+	next := make(chan string, 1)
+	go func() {
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			next <- "stream error: " + err.Error()
+			return
+		}
+		next <- string(data)
+	}()
+	select {
+	case event := <-next:
+		t.Fatalf("unchanged document produced an event: %q", event)
+	case <-time.After(100 * time.Millisecond):
+	}
+	writeFile(t, dir, name, "# Changed document")
+	select {
+	case event := <-next:
+		want := "event: version\ndata: " + b.fingerprint(name) + "\n\n"
+		if event != want || event == initial {
+			t.Errorf("change event = %q, want %q", event, want)
+		}
+	case <-ctx.Done():
+		t.Fatal("no change notification arrived")
+	}
+	for _, target := range []string{"/.hidden.md", "/../escape.md", "/a\\b.md"} {
+		w := request(b, http.MethodGet, "/.browsemd/events?path="+url.QueryEscape(target))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("events for %q = %d, want 404", target, w.Code)
+		}
+	}
+	w := request(b, http.MethodHead, "/.browsemd/events?path="+url.QueryEscape("/"+name))
+	if w.Code != http.StatusOK || w.Body.Len() != 0 {
+		t.Error("events HEAD should return headers without streaming")
+	}
+	w = request(b, http.MethodPost, "/.browsemd/events?path=/")
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST events = %d", w.Code)
+	}
+}
+
 func TestLiveReload(t *testing.T) {
 	b, dir := testBrowser(t)
 	if err := os.Mkdir(filepath.Join(dir, "sub"), 0700); err != nil {
@@ -421,6 +516,20 @@ func TestLiveReload(t *testing.T) {
 	}
 	writeFile(t, dir, "doc.md", "# Doc")
 	writeFile(t, dir, "sub/inner.md", "# Inner")
+
+	for _, name := range []string{"Structured Systems Design.md", "notes #1 & 100%.md", "caf\u00e9.md", "literal%20name.md"} {
+		t.Run(name, func(t *testing.T) {
+			writeFile(t, dir, name, "# Document")
+			page := request(b, http.MethodGet, fileURL(name, false))
+			version := request(b, http.MethodGet, "/.browsemd/version?path="+url.QueryEscape("/"+name))
+			if page.Code != http.StatusOK || version.Code != http.StatusOK || version.Body.String() == "gone" {
+				t.Fatalf("page status %d, version status %d, token %q", page.Code, version.Code, version.Body.String())
+			}
+			if !strings.Contains(page.Body.String(), `content="`+version.Body.String()+`"`) {
+				t.Error("embedded version does not match the decoded filename's version")
+			}
+		})
+	}
 
 	w := request(b, http.MethodGet, "/doc.md")
 	body := w.Body.String()

@@ -1,26 +1,39 @@
 (() => {
   const meta = document.querySelector('meta[name="browsemd-version"]');
-  let current = meta ? meta.content : "";
-  const url = "/.browsemd/version?path=" + encodeURIComponent(location.pathname);
+  const current = meta ? meta.content : "";
+  const url = "/.browsemd/events?path=" + encodeURIComponent(decodeURIComponent(location.pathname));
+  let events;
+  let changed = false;
 
-  async function check() {
-    if (document.hidden) {
-      return;
-    }
-    let token;
-    try {
-      const response = await fetch(url, { cache: "no-store" });
-      token = response.ok ? await response.text() : `status-${response.status}`;
-    } catch {
-      return; // Server unavailable; keep the current page and retry.
-    }
-    if (current === "") {
-      current = token;
-    } else if (token !== current) {
-      location.reload();
-    }
+  function connect() {
+    events = new EventSource(url);
+    events.addEventListener("version", (event) => {
+      if (current !== "" && event.data !== current) {
+        changed = true;
+        events.close();
+        if (!document.hidden) {
+          location.reload();
+        }
+      }
+    });
   }
 
-  setInterval(check, 1000);
-  document.addEventListener("visibilitychange", check);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      events?.close();
+    } else if (changed) {
+      location.reload();
+    } else {
+      connect();
+    }
+  });
+  if (!document.hidden) {
+    connect();
+  }
+  addEventListener("pagehide", () => events?.close());
+  addEventListener("pageshow", (event) => {
+    if (event.persisted && !document.hidden) {
+      connect();
+    }
+  });
 })();

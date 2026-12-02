@@ -10,8 +10,8 @@ go run . /path/to/markdown
 
 Open <http://127.0.0.1:8080> in a browser. The directory defaults to the current
 directory. Browse subdirectories and select a `.md` or `.markdown` file to render
-it. Open pages refresh automatically within about a second when the document,
-or a Markdown file, image or subdirectory beside it, is added, changed or
+it. Open pages receive Server-Sent Events and refresh within about a second
+when the document, or a Markdown file, image or subdirectory beside it, is added, changed or
 removed (scroll position is normally restored by the browser). Refreshing is
 paused while the tab is hidden. No generated HTML is written to disk.
 Document pages include a left-hand panel listing Markdown files in the same
@@ -32,7 +32,9 @@ at startup. Stop with Ctrl-C.
 ## Rendering and file access
 
 - Supports GitHub-flavored Markdown: tables, task lists, strikethrough, and
-  fenced code blocks. Headings have IDs for fragment links.
+  fenced code blocks. Language-tagged blocks (for example, `python` and
+  `javascript`) receive server-side syntax highlighting with light and dark
+  themes; unknown languages remain plain code. Headings have IDs for fragment links.
 - Fenced `mermaid` code blocks are rendered as diagrams in the browser. Mermaid
   11.12.3 is bundled for offline use (see [license](assets/mermaid-LICENSE));
   JavaScript is required, and invalid diagrams retain their source with an error

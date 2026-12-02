@@ -25,8 +25,11 @@ import (
 	"syscall"
 	"time"
 
+	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
+	"github.com/alecthomas/chroma/v2/styles"
 	"github.com/spf13/cobra"
 	"github.com/yuin/goldmark"
+	highlighting "github.com/yuin/goldmark-highlighting/v2"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
@@ -82,6 +85,7 @@ func run(ctx context.Context, dir, addr string) error {
 func serve(ctx context.Context, root *os.Root, listener net.Listener) error {
 	server := &http.Server{
 		Handler:           newBrowser(root),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -115,10 +119,43 @@ func newBrowser(root *os.Root) *browser {
 	return &browser{
 		root: root,
 		markdown: goldmark.New(
-			goldmark.WithExtensions(extension.GFM),
+			goldmark.WithExtensions(extension.GFM, highlighting.NewHighlighting(
+				highlighting.WithFormatOptions(chromahtml.WithClasses(true), chromahtml.PreventSurroundingPre(true)),
+				highlighting.WithWrapperRenderer(codeBlockWrapper),
+			)),
 			goldmark.WithParserOptions(parser.WithAutoHeadingID()),
 		),
 	}
+}
+
+func codeBlockWrapper(w util.BufWriter, ctx highlighting.CodeBlockContext, entering bool) {
+	if !entering {
+		_, _ = w.WriteString("</code></pre>\n")
+		return
+	}
+	if ctx.Highlighted() {
+		_, _ = w.WriteString(`<pre class="chroma"><code`)
+	} else {
+		_, _ = w.WriteString("<pre><code")
+	}
+	if language, ok := ctx.Language(); ok {
+		_, _ = fmt.Fprintf(w, ` class="language-%s"`, html.EscapeString(string(language)))
+	}
+	_ = w.WriteByte('>')
+}
+
+func syntaxCSS() (template.CSS, error) {
+	var css bytes.Buffer
+	formatter := chromahtml.New(chromahtml.WithClasses(true))
+	if err := formatter.WriteCSS(&css, styles.Get("github")); err != nil {
+		return "", err
+	}
+	css.WriteString("@media (prefers-color-scheme: dark) {\n")
+	if err := formatter.WriteCSS(&css, styles.Get("dracula")); err != nil {
+		return "", err
+	}
+	css.WriteString("}\n")
+	return template.CSS(css.String()), nil
 }
 
 type entry struct {
@@ -396,6 +433,9 @@ func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/.browsemd/version":
 		b.serveVersion(w, r)
 		return
+	case "/.browsemd/events":
+		b.serveEvents(w, r)
+		return
 	}
 	if script != nil {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -549,6 +589,58 @@ func (b *browser) serveVersion(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (b *browser) serveEvents(w http.ResponseWriter, r *http.Request) {
+	name, ok := requestName(r.URL.Query().Get("path"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if _, ok := w.(http.Flusher); !ok {
+		http.Error(w, "Streaming is unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if r.Method == http.MethodHead {
+		return
+	}
+	controller := http.NewResponseController(w)
+	send := func(message string) bool {
+		if _, err := io.WriteString(w, message); err != nil {
+			log.Printf("write events for %q: %v", name, err)
+			return false
+		}
+		if err := controller.Flush(); err != nil {
+			log.Printf("flush events for %q: %v", name, err)
+			return false
+		}
+		return true
+	}
+	current := b.fingerprint(name)
+	if !send("event: version\ndata: " + current + "\n\n") {
+		return
+	}
+	changes := time.NewTicker(time.Second)
+	defer changes.Stop()
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-changes.C:
+			if next := b.fingerprint(name); next != current {
+				send("event: version\ndata: " + next + "\n\n")
+				return
+			}
+		case <-heartbeat.C:
+			if !send(": keep-alive\n\n") {
+				return
+			}
+		}
+	}
+}
+
 func serveImage(w http.ResponseWriter, r *http.Request, contentType string, info fs.FileInfo, file io.ReadSeeker) {
 	w.Header().Set("Content-Type", contentType)
 	if contentType == "image/svg+xml" {
@@ -609,4 +701,4 @@ func fileURL(name string, dir bool) string {
 //go:embed assets/page.html
 var templateFS embed.FS
 
-var pageTemplate = template.Must(template.ParseFS(templateFS, "assets/page.html"))
+var pageTemplate = template.Must(template.New("page.html").Funcs(template.FuncMap{"syntaxCSS": syntaxCSS}).ParseFS(templateFS, "assets/page.html"))

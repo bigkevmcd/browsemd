@@ -63,6 +63,22 @@ func TestServeGracefulShutdown(t *testing.T) {
 	}
 }
 
+func TestServeShutdownWithEventStream(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "doc.md", "# Document")
+	url, cancel, result := startServer(t, dir)
+	client := &http.Client{Timeout: 4 * time.Second}
+	response, err := client.Get(url + "/.browsemd/events?path=/doc.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	cancel()
+	if err := waitResult(t, result); err != nil {
+		t.Errorf("shutdown with active event stream = %v", err)
+	}
+}
+
 func TestServeForcedShutdown(t *testing.T) {
 	old := shutdownTimeout
 	shutdownTimeout = 50 * time.Millisecond
