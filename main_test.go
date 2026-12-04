@@ -24,7 +24,7 @@ func TestCommandHelpAndErrors(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"browsemd [directory]", "--addr", "--help"} {
+	for _, want := range []string{"browsemd [directory]", "--addr", "--no-open", "--help"} {
 		if !strings.Contains(output.String(), want) {
 			t.Errorf("help missing %q", want)
 		}
@@ -296,7 +296,9 @@ func TestDocumentSidebar(t *testing.T) {
 	}
 	body := w.Body.String()
 	for _, want := range []string{
-		`<aside class="sidebar" aria-label="Markdown files">`,
+		`<input type="checkbox" id="sidebar-toggle" class="sidebar-toggle" aria-label="Show Markdown files" aria-controls="sidebar" checked>`,
+		`<label for="sidebar-toggle"><span class="hide-sidebar">Hide Markdown files</span><span class="show-sidebar">Show Markdown files</span></label>`,
+		`<aside id="sidebar" class="sidebar" aria-label="Markdown files">`,
 		`href="/docs/current.md" aria-current="page">Current document`,
 		`href="/docs/guide%20%23&amp;.MD">A formatted guide &amp; code`,
 		`href="/docs/untitled.markdown">untitled.markdown</a>`,

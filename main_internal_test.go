@@ -126,14 +126,132 @@ func TestRunErrors(t *testing.T) {
 	}
 	defer occupied.Close()
 	for name, addr := range map[string]string{"in use": occupied.Addr().String(), "invalid": "not-an-address"} {
-		if err := run(context.Background(), t.TempDir(), addr); err == nil || !strings.Contains(err.Error(), "listen") {
+		if err := run(context.Background(), t.TempDir(), addr, nil); err == nil || !strings.Contains(err.Error(), "listen") {
 			t.Errorf("%s: error = %v", name, err)
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := run(ctx, t.TempDir(), "127.0.0.1:0"); err != nil {
+	if err := run(ctx, t.TempDir(), "127.0.0.1:0", nil); err != nil {
 		t.Errorf("run with cancelled context = %v", err)
+	}
+}
+
+func TestListenerURL(t *testing.T) {
+	for _, tc := range []struct {
+		addr string
+		want string
+	}{
+		{"127.0.0.1:1234", "http://127.0.0.1:1234"},
+		{"0.0.0.0:1234", "http://127.0.0.1:1234"},
+		{"[::]:1234", "http://[::1]:1234"},
+		{"[::1]:1234", "http://[::1]:1234"},
+		{"[fe80::1%en0]:1234", "http://[fe80::1%25en0]:1234"},
+	} {
+		addr, err := net.ResolveTCPAddr("tcp", tc.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := listenerURL(addr); got != tc.want {
+			t.Errorf("listenerURL(%q) = %q, want %q", tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestCommandBrowserOpening(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		noOpen bool
+	}{
+		{"default", false},
+		{"disabled", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := listener.Addr().String()
+			listener.Close()
+
+			opened := make(chan string, 1)
+			cmd := newCommandWithOpener(func(url string) error {
+				opened <- url
+				return errors.New("browser unavailable")
+			})
+			args := []string{"--addr", addr, t.TempDir()}
+			if tc.noOpen {
+				args = append(args, "--no-open")
+			}
+			cmd.SetArgs(args)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			result := make(chan error, 1)
+			go func() { result <- cmd.ExecuteContext(ctx) }()
+
+			serverURL := "http://" + addr
+			client := &http.Client{Timeout: time.Second}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				resp, err := client.Get(serverURL)
+				if err == nil {
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						t.Fatalf("server status = %d", resp.StatusCode)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("server did not start: %v", err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			select {
+			case got := <-opened:
+				if tc.noOpen || got != serverURL {
+					t.Errorf("opened %q, no-open = %v, want %q", got, tc.noOpen, serverURL)
+				}
+			case <-time.After(100 * time.Millisecond):
+				if !tc.noOpen {
+					t.Error("browser was not opened")
+				}
+			}
+			cancel()
+			if err := waitResult(t, result); err != nil {
+				t.Errorf("server failed after browser opening: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunOpensActualEphemeralPort(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	opened := make(chan string, 1)
+	result := make(chan error, 1)
+	dir := t.TempDir()
+	go func() {
+		result <- run(ctx, dir, "127.0.0.1:0", func(url string) error {
+			opened <- url
+			return nil
+		})
+	}()
+	select {
+	case url := <-opened:
+		resp, err := http.Get(url)
+		if err != nil {
+			t.Fatalf("opening %q: %v", url, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("status = %d", resp.StatusCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("browser was not opened")
+	}
+	cancel()
+	if err := waitResult(t, result); err != nil {
+		t.Fatal(err)
 	}
 }
 

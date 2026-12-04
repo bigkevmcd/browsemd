@@ -17,8 +17,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -42,8 +44,12 @@ func main() {
 }
 
 func newCommand() *cobra.Command {
+	return newCommandWithOpener(openBrowser)
+}
+
+func newCommandWithOpener(opener func(string) error) *cobra.Command {
 	var addr, export string
-	var clean bool
+	var clean, noOpen bool
 	cmd := &cobra.Command{
 		Use:           "browsemd [directory]",
 		Short:         "Browse and render a directory of Markdown files",
@@ -55,20 +61,48 @@ func newCommand() *cobra.Command {
 			if len(args) == 1 {
 				dir = args[0]
 			}
-			if clean && export == "" {
+			if clean && !cmd.Flags().Changed("export") {
 				return errors.New("--clean requires --export")
 			}
-			if export != "" {
+			if cmd.Flags().Changed("export") {
+				if export == "" {
+					return errors.New("output directory must not be empty")
+				}
 				return runExport(dir, export, exportOptions{Clean: clean})
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return run(ctx, dir, addr)
+			open := opener
+			if noOpen {
+				open = nil
+			}
+			return run(ctx, dir, addr, open)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
 	cmd.Flags().StringVar(&export, "export", "", "write a static HTML site to this directory instead of serving")
 	cmd.Flags().BoolVar(&clean, "clean", false, "with --export, first remove the previous export from the output directory")
+	cmd.Flags().BoolVar(&noOpen, "no-open", false, "Do not open the browser automatically")
+	var output string
+	exportCmd := &cobra.Command{
+		Use:   "export [directory]",
+		Short: "Export a static HTML site",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) == 1 {
+				dir = args[0]
+			}
+			if output == "" {
+				return errors.New("output directory must not be empty")
+			}
+			return runExport(dir, output, exportOptions{Clean: clean})
+		},
+	}
+	exportCmd.Flags().StringVar(&output, "output", "", "output directory for the static HTML site")
+	exportCmd.Flags().BoolVar(&clean, "clean", false, "remove the previous export from the output directory first")
+	cobra.CheckErr(exportCmd.MarkFlagRequired("output"))
+	cmd.AddCommand(exportCmd)
 	return cmd
 }
 
@@ -76,7 +110,7 @@ func newCommand() *cobra.Command {
 var shutdownTimeout = 5 * time.Second
 
 // run serves dir on addr until ctx is cancelled.
-func run(ctx context.Context, dir, addr string) error {
+func run(ctx context.Context, dir, addr string, opener func(string) error) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("open directory: %w", err)
@@ -86,7 +120,45 @@ func run(ctx context.Context, dir, addr string) error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	if opener != nil && ctx.Err() == nil {
+		url := listenerURL(listener.Addr())
+		go func() {
+			if err := opener(url); err != nil {
+				log.Printf("Could not open browser: %v", err)
+			}
+		}()
+	}
 	return serve(ctx, root, listener)
+}
+
+func listenerURL(addr net.Addr) string {
+	tcpAddr := addr.(*net.TCPAddr)
+	host := tcpAddr.IP.String()
+	if tcpAddr.IP.IsUnspecified() {
+		if tcpAddr.IP.To4() != nil {
+			host = "127.0.0.1"
+		} else {
+			host = "::1"
+		}
+	} else if tcpAddr.Zone != "" {
+		host += "%" + tcpAddr.Zone
+	}
+	return (&url.URL{Scheme: "http", Host: net.JoinHostPort(host, fmt.Sprint(tcpAddr.Port))}).String()
+}
+
+func openBrowser(url string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", url)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	case "linux", "freebsd", "openbsd", "netbsd":
+		cmd = exec.Command("xdg-open", url)
+	default:
+		return fmt.Errorf("automatic browser opening is not supported on %s", runtime.GOOS)
+	}
+	return cmd.Run()
 }
 
 // serve serves root on listener until ctx is cancelled, then shuts down
@@ -100,7 +172,7 @@ func serve(ctx context.Context, root *os.Root, listener net.Listener) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	log.Printf("Browsing %s at http://%s", root.Name(), listener.Addr())
+	log.Printf("Browsing %s at %s", root.Name(), listenerURL(listener.Addr()))
 	select {
 	case err := <-done:
 		return err

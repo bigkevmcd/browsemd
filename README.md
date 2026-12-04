@@ -2,22 +2,27 @@
 
 A local, on-demand Markdown browser written in Go.
 
+![browsemd showing a Markdown document and file sidebar](assets/screenshot.png)
+
 ## Usage
 
 ```sh
 go run . /path/to/markdown
 ```
 
-Open <http://127.0.0.1:8080> in a browser. The directory defaults to the current
-directory. Browse subdirectories and select a `.md` or `.markdown` file to render
+The server opens in your default browser automatically. Use `--no-open` to
+disable this, or open the printed URL manually if the browser cannot be opened.
+The directory defaults to the current directory. Browse subdirectories and
+select a `.md` or `.markdown` file to render
 it. Open pages receive Server-Sent Events and refresh within about a second
 when the document, or a Markdown file, image or subdirectory beside it, is added, changed or
 removed (scroll position is normally restored by the browser). Refreshing is
 paused while the tab is hidden. No generated HTML is written to disk.
 Document pages include a left-hand panel listing Markdown files in the same
 directory. Labels use each document's first H1 heading, falling back to its
-filename. The current document is highlighted; on small screens the panel
-appears above the content.
+filename. The current document is highlighted; use "Hide Markdown files" or
+"Show Markdown files" in the navigation to toggle the panel. On small screens
+the panel appears above the content.
 
 ```sh
 go build -o browsemd .
@@ -32,7 +37,7 @@ at startup. Stop with Ctrl-C.
 ## Static export
 
 ```sh
-browsemd --export ./site /path/to/markdown
+browsemd export --output ./site /path/to/markdown
 ```
 
 Writes a static copy of what the browser shows, ready to publish: each directory
@@ -51,6 +56,9 @@ document would stay published. Add `--clean` to empty the output directory
 first. It refuses to touch a non-empty directory that browsemd did not create
 (every export writes a `.browsemd-export` marker file), and it checks for
 overlap with the source before deleting anything.
+Exporting does not open a browser.
+The older `browsemd --export ./site /path/to/markdown` form is also supported.
+To browse a directory named `export`, specify it as `./export`.
 
 ## Rendering and file access
 

@@ -8,8 +8,14 @@
 <style>
 :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.6; }
 body { max-width: 1280px; margin: 0 auto; padding: 24px; overflow-wrap: anywhere; }
-nav { display: flex; gap: 20px; padding-bottom: 16px; border-bottom: 1px solid #8885; }
+nav { display: flex; flex-wrap: wrap; gap: 20px; padding-bottom: 16px; border-bottom: 1px solid #8885; }
+.sidebar-toggle { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+nav label { cursor: pointer; color: light-dark(#0969da, #79b8ff); text-decoration: underline; }
+.sidebar-toggle:focus-visible ~ nav label { outline: 2px solid currentColor; outline-offset: 3px; }
+.sidebar-toggle:checked ~ nav .show-sidebar, .sidebar-toggle:not(:checked) ~ nav .hide-sidebar { display: none; }
 .page-view { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 32px; padding-top: 24px; }
+.sidebar-toggle:not(:checked) ~ .page-view { grid-template-columns: minmax(0, 1fr); }
+.sidebar-toggle:not(:checked) ~ .page-view .sidebar { display: none; }
 .sidebar { position: sticky; top: 24px; align-self: start; max-height: calc(100vh - 48px); overflow-y: auto; border-right: 1px solid #8885; padding-right: 16px; }
 .sidebar h2 { font-size: 1rem; margin-top: 0; }
 .sidebar ul { list-style: none; margin: 0; padding: 0; }
@@ -40,7 +46,8 @@ th, td { border: 1px solid #8886; padding: 6px 12px; overflow-wrap: normal; }
 </style>
 </head>
 <body>
-<nav aria-label="Navigation"><a href="{{.Home}}">browsemd</a><a href="{{.Parent}}">Parent directory</a></nav>
+{{if not .IsDir}}<input type="checkbox" id="sidebar-toggle" class="sidebar-toggle" aria-label="Show Markdown files" aria-controls="sidebar" checked>{{end}}
+<nav aria-label="Navigation"><a href="{{.Home}}">browsemd</a><a href="{{.Parent}}">Parent directory</a>{{if not .IsDir}}<label for="sidebar-toggle"><span class="hide-sidebar">Hide Markdown files</span><span class="show-sidebar">Show Markdown files</span></label>{{end}}</nav>
 {{if .IsDir}}
 <h1>{{.Title}}/</h1>
 <ul class="files">
@@ -48,7 +55,7 @@ th, td { border: 1px solid #8886; padding: 6px 12px; overflow-wrap: normal; }
 {{else}}<li>No Markdown files or subdirectories.</li>{{end}}
 </ul>
 {{else}}<div class="page-view">
-<aside class="sidebar" aria-label="Markdown files">
+<aside id="sidebar" class="sidebar" aria-label="Markdown files">
 <h2>Markdown files</h2>
 <ul>
 {{range .Sidebar}}<li><a href="{{.URL}}"{{if .Current}} aria-current="page"{{end}}>{{.Title}}{{if ne .Title .Name}}<small>{{.Name}}</small>{{end}}</a></li>

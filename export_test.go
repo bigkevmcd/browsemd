@@ -80,9 +80,44 @@ func TestExportRewritesMarkdownLinks(t *testing.T) {
 func TestExportSidebarAndNavigationAreRelative(t *testing.T) {
 	out := testExport(t, map[string]string{"sub/a.md": "# A", "sub/b.md": "# B"})
 	page := readOut(t, out, "sub/a.html")
-	assertContains(t, page, `href="b.html"`, `href="../index.html"`)
+	assertContains(t, page, `href="b.html"`, `href="../index.html"`, `id="sidebar-toggle"`, `id="sidebar"`)
 	if strings.Contains(page, `href="/`) {
 		t.Errorf("page has root-absolute link:\n%s", page)
+	}
+}
+
+func TestExportDoesNotOpenBrowser(t *testing.T) {
+	for _, mode := range []string{"command", "flag"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, dir, "a.md", "# A")
+			out := filepath.Join(t.TempDir(), "site")
+			opened := false
+			cmd := newCommandWithOpener(func(string) error {
+				opened = true
+				return nil
+			})
+			if mode == "command" {
+				cmd.SetArgs([]string{"export", dir, "--output", out})
+			} else {
+				cmd.SetArgs([]string{"--export", out, dir})
+			}
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if opened {
+				t.Error("export opened the browser")
+			}
+			assertContains(t, readOut(t, out, "a.html"), "<h1")
+		})
+	}
+}
+
+func TestExportCommandRequiresOutput(t *testing.T) {
+	cmd := newCommandWithOpener(nil)
+	cmd.SetArgs([]string{"export"})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "output") {
+		t.Fatalf("error = %v, want missing output flag", err)
 	}
 }
 
@@ -90,7 +125,7 @@ func TestExportDirectoryIndexes(t *testing.T) {
 	out := testExport(t, map[string]string{"top.md": "x", "sub/in.md": "y", ".hidden/h.md": "z", "notes.txt": "n"})
 	assertContains(t, readOut(t, out, "index.html"), `href="top.html"`, `href="sub/index.html"`)
 	assertContains(t, readOut(t, out, "sub/index.html"), `href="in.html"`)
-	if strings.Contains(readOut(t, out, "index.html"), "hidden") {
+	if strings.Contains(readOut(t, out, "index.html"), `href=".hidden/`) {
 		t.Error("hidden directory listed")
 	}
 	for _, name := range []string{".hidden", "notes.txt"} {
