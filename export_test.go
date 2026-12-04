@@ -32,7 +32,7 @@ func tryExport(t *testing.T, files map[string]string) (out string, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { root.Close() })
+	t.Cleanup(func() { closeTest(t, root) })
 	out = filepath.Join(t.TempDir(), "site")
 	return out, exportSite(root, out, exportOptions{})
 }
@@ -159,7 +159,7 @@ func TestExportRejectsOverlappingDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	defer closeTest(t, root)
 	for name, out := range map[string]string{
 		"inside source": filepath.Join(src, "site"),
 		"same":          src,
@@ -213,7 +213,7 @@ func exportTo(t *testing.T, src, out string, opts exportOptions) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	defer closeTest(t, root)
 	return exportSite(root, out, opts)
 }
 

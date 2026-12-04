@@ -36,7 +36,7 @@ func runExport(dir, out string, opts exportOptions) error {
 	if err != nil {
 		return fmt.Errorf("open directory: %w", err)
 	}
-	defer root.Close()
+	defer closeLogged(root, "root directory")
 	if err := exportSite(root, out, opts); err != nil {
 		return err
 	}
@@ -184,7 +184,7 @@ func (e *exporter) dir(name string) error {
 		return err
 	}
 	items, err := d.ReadDir(-1)
-	d.Close()
+	closeLogged(d, name)
 	if err != nil {
 		return err
 	}
@@ -228,7 +228,7 @@ func (e *exporter) regularSource(name string) (data []byte, ok bool, err error) 
 	if err != nil {
 		return nil, false, err
 	}
-	defer f.Close()
+	defer closeLogged(f, name)
 	data, err = readLimited(f)
 	if errors.Is(err, errTooLarge) {
 		log.Printf("skipping %q: %v", name, err)
@@ -262,7 +262,7 @@ func (e *exporter) image(name string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer closeLogged(f, name)
 	data, err := io.ReadAll(f)
 	if err != nil {
 		return err

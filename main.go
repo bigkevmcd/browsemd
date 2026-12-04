@@ -115,7 +115,7 @@ func run(ctx context.Context, dir, addr string, opener func(string) error) error
 	if err != nil {
 		return fmt.Errorf("open directory: %w", err)
 	}
-	defer root.Close()
+	defer closeLogged(root, "root directory")
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -159,6 +159,12 @@ func openBrowser(url string) error {
 		return fmt.Errorf("automatic browser opening is not supported on %s", runtime.GOOS)
 	}
 	return cmd.Run()
+}
+
+func closeLogged(c io.Closer, name string) {
+	if err := c.Close(); err != nil {
+		log.Printf("close %s: %v", name, err)
+	}
 }
 
 // serve serves root on listener until ctx is cancelled, then shuts down
@@ -392,7 +398,7 @@ func (b *browser) documentLinks(current string) ([]documentLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer closeLogged(file, dir)
 	items, err := file.ReadDir(-1)
 	if err != nil {
 		return nil, err
@@ -435,7 +441,7 @@ func (b *browser) titleFor(name, fallback string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer closeLogged(file, name)
 	if title, ok := b.titles.get(name, info); ok {
 		return title, nil
 	}
@@ -463,7 +469,14 @@ func headingText(node ast.Node, source []byte) string {
 		case *ast.String:
 			value.Write(n.Value)
 		case *ast.CodeSpan:
-			value.Write(n.Text(source))
+			for textNode := n.FirstChild(); textNode != nil; textNode = textNode.NextSibling() {
+				if text, ok := textNode.(*ast.Text); ok {
+					value.Write(text.Value(source))
+					if text.SoftLineBreak() {
+						value.WriteByte('\n')
+					}
+				}
+			}
 		case *ast.AutoLink:
 			value.Write(n.Label(source))
 		default:
@@ -559,7 +572,7 @@ func (b *browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.fileError(w, r, err)
 		return
 	}
-	defer file.Close()
+	defer closeLogged(file, name)
 	switch {
 	case info.IsDir():
 		b.serveDirectory(w, r, name, file)
@@ -700,13 +713,13 @@ func (b *browser) fingerprint(name string) string {
 	if !info.IsDir() {
 		// A directory's own mtime also changes for hidden entries, so only
 		// files contribute their own metadata.
-		fmt.Fprintf(h, "%s|%d|%d\n", name, info.Size(), info.ModTime().UnixNano())
+		_, _ = fmt.Fprintf(h, "%s|%d|%d\n", name, info.Size(), info.ModTime().UnixNano())
 	}
 	d, err := b.root.Open(dir)
 	if err != nil {
 		return "gone"
 	}
-	defer d.Close()
+	defer closeLogged(d, dir)
 	items, err := d.ReadDir(-1)
 	if err != nil {
 		return "gone"
@@ -714,15 +727,15 @@ func (b *browser) fingerprint(name string) string {
 	slices.SortFunc(items, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	for _, item := range items {
 		n := item.Name()
-		if isHiddenName(n) || !(item.IsDir() || isMarkdown(n) || imageType(n) != "") {
+		if isHiddenName(n) || (!item.IsDir() && !isMarkdown(n) && imageType(n) == "") {
 			continue
 		}
 		fi, err := b.root.Stat(path.Join(dir, n))
 		if err != nil {
-			fmt.Fprintf(h, "%s|error\n", n)
+			_, _ = fmt.Fprintf(h, "%s|error\n", n)
 			continue
 		}
-		fmt.Fprintf(h, "%s|%t|%d|%d\n", n, fi.IsDir(), fi.Size(), fi.ModTime().UnixNano())
+		_, _ = fmt.Fprintf(h, "%s|%t|%d|%d\n", n, fi.IsDir(), fi.Size(), fi.ModTime().UnixNano())
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

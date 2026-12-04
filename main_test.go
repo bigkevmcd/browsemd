@@ -56,7 +56,7 @@ func testBrowser(t *testing.T) (*browser, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { root.Close() })
+	t.Cleanup(func() { closeTest(t, root) })
 	return newBrowser(root), dir
 }
 
@@ -461,7 +461,7 @@ func TestLiveReloadEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
+	defer closeTest(t, response.Body)
 	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("unexpected stream response: %d, %v", response.StatusCode, response.Header)
 	}

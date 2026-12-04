@@ -74,7 +74,11 @@ func TestUnreadablePaths(t *testing.T) {
 		if err := os.Chmod(filepath.Join(dir, name), 0); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Chmod(filepath.Join(dir, name), 0700)
+		defer func() {
+			if err := os.Chmod(filepath.Join(dir, name), 0700); err != nil {
+				t.Errorf("restore permissions: %v", err)
+			}
+		}()
 	}
 	for _, target := range []string{"/secret.md", "/locked/"} {
 		if w := request(b, http.MethodGet, target); w.Code != http.StatusNotFound {
@@ -99,7 +103,7 @@ func TestExportSkipsAndDoesNotLinkFIFOs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	defer closeTest(t, root)
 	out := filepath.Join(t.TempDir(), "site")
 	if err := exportSite(root, out, exportOptions{}); err != nil {
 		t.Fatal(err)

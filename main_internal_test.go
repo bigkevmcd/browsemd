@@ -15,13 +15,20 @@ import (
 	"time"
 )
 
+func closeTest(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("close: %v", err)
+	}
+}
+
 func startServer(t *testing.T, dir string) (url string, cancel context.CancelFunc, result chan error) {
 	t.Helper()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { root.Close() })
+	t.Cleanup(func() { closeTest(t, root) })
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +60,7 @@ func TestServeGracefulShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	closeTest(t, resp.Body)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), ">Served</h1>") {
 		t.Fatalf("unexpected response %d: %s", resp.StatusCode, body)
 	}
@@ -72,7 +79,7 @@ func TestServeShutdownWithEventStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
+	defer closeTest(t, response.Body)
 	cancel()
 	if err := waitResult(t, result); err != nil {
 		t.Errorf("shutdown with active event stream = %v", err)
@@ -89,7 +96,7 @@ func TestServeForcedShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer closeTest(t, conn)
 	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +112,7 @@ func TestServeStopsWhenListenerFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	defer closeTest(t, root)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +120,7 @@ func TestServeStopsWhenListenerFails(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { result <- serve(context.Background(), root, listener) }()
 	time.Sleep(20 * time.Millisecond)
-	listener.Close()
+	closeTest(t, listener)
 	if err := waitResult(t, result); err == nil || errors.Is(err, http.ErrServerClosed) {
 		t.Errorf("serve error = %v, want a listener error", err)
 	}
@@ -124,7 +131,7 @@ func TestRunErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer occupied.Close()
+	defer closeTest(t, occupied)
 	for name, addr := range map[string]string{"in use": occupied.Addr().String(), "invalid": "not-an-address"} {
 		if err := run(context.Background(), t.TempDir(), addr, nil); err == nil || !strings.Contains(err.Error(), "listen") {
 			t.Errorf("%s: error = %v", name, err)
@@ -172,7 +179,7 @@ func TestCommandBrowserOpening(t *testing.T) {
 				t.Fatal(err)
 			}
 			addr := listener.Addr().String()
-			listener.Close()
+			closeTest(t, listener)
 
 			opened := make(chan string, 1)
 			cmd := newCommandWithOpener(func(url string) error {
@@ -195,7 +202,7 @@ func TestCommandBrowserOpening(t *testing.T) {
 			for {
 				resp, err := client.Get(serverURL)
 				if err == nil {
-					resp.Body.Close()
+					closeTest(t, resp.Body)
 					if resp.StatusCode != http.StatusOK {
 						t.Fatalf("server status = %d", resp.StatusCode)
 					}
@@ -242,7 +249,7 @@ func TestRunOpensActualEphemeralPort(t *testing.T) {
 		if err != nil {
 			t.Fatalf("opening %q: %v", url, err)
 		}
-		resp.Body.Close()
+		closeTest(t, resp.Body)
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("status = %d", resp.StatusCode)
 		}
@@ -288,6 +295,8 @@ func TestDocumentTitles(t *testing.T) {
 	for _, tc := range []struct{ name, source, want string }{
 		{"plain", "# Title", "Title"},
 		{"code span", "# Use `go test` now", "Use go test now"},
+		{"code span literals", "# Use `a &amp; \\* b`", "Use a &amp; \\* b"},
+		{"multiline code span", "Use `line one\nline two`\n======================", "Use line one line two"},
 		{"emphasis and link", "# A *b* [c](d.md)", "A b c"},
 		{"entity and escape", "# R&amp;D \\* done", "R&D * done"},
 		{"soft break", "Line one\nline two\n========", "Line one line two"},
