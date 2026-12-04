@@ -49,6 +49,9 @@ func runExport(dir, out string, opts exportOptions) error {
 // and images are copied. All links are relative so the site can be hosted
 // under any path.
 func exportSite(root *os.Root, out string, opts exportOptions) error {
+	if out == "" {
+		return errors.New("output directory must not be empty")
+	}
 	src, err := resolvePath(root.Name())
 	if err != nil {
 		return err
@@ -57,23 +60,46 @@ func exportSite(root *os.Root, out string, opts exportOptions) error {
 	if err != nil {
 		return err
 	}
-	if pathContains(src, dst) || pathContains(dst, src) {
+	outputInSource, err := pathContains(src, dst)
+	if err != nil {
+		return err
+	}
+	sourceInOutput, err := pathContains(dst, src)
+	if err != nil {
+		return err
+	}
+	if outputInSource || sourceInOutput {
 		return errors.New("output and source directories must not overlap")
 	}
+	if info, err := os.Lstat(filepath.Clean(out)); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("output directory must not be a symlink")
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if opts.Clean {
-		if err := cleanOutput(dst); err != nil {
+		if err := validateCleanOutput(dst); err != nil {
 			return err
 		}
 	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dst, exportMarker), nil, 0o644); err != nil {
+	temp, err := os.MkdirTemp(filepath.Dir(dst), ".browsemd-stage-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.RemoveAll(temp); err != nil {
+			log.Printf("remove staging directory %q: %v", temp, err)
+		}
+	}()
+	stage := filepath.Join(temp, "site")
+	if err := os.Mkdir(stage, 0o755); err != nil {
 		return err
 	}
 	b := &browser{root: root, static: true}
 	b.markdown = newMarkdown(true, b.isDirectory)
-	e := &exporter{browser: b, out: dst}
+	e := &exporter{browser: b, out: stage}
 	if err := e.dir("."); err != nil {
 		return err
 	}
@@ -84,12 +110,45 @@ func exportSite(root *os.Root, out string, opts exportOptions) error {
 			}
 		}
 	}
-	return nil
+	if err := e.write(exportMarker, nil); err != nil {
+		return err
+	}
+	if opts.Clean {
+		return replaceExport(stage, dst)
+	}
+	return mergeExport(stage, dst)
 }
 
-// cleanOutput empties dir if it is missing, empty, or a previous export. Any
-// other directory is refused so that a mistyped path cannot delete real data.
-func cleanOutput(dir string) error {
+// validateCleanOutput refuses to replace an unrelated non-empty directory.
+func validateCleanOutput(dir string) error {
+	cwd, err := resolvePath(".")
+	if err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	home, err = resolvePath(home)
+	if err != nil {
+		return err
+	}
+	containsCWD, err := pathContains(dir, cwd)
+	if err != nil {
+		return err
+	}
+	containsHome, err := pathContains(dir, home)
+	if err != nil {
+		return err
+	}
+	if containsCWD || containsHome {
+		return errors.New("output directory must not contain the current or home directory")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+		return errors.New("output directory must not be a Git repository root")
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -103,12 +162,74 @@ func cleanOutput(dir string) error {
 	if _, err := os.Stat(filepath.Join(dir, exportMarker)); err != nil {
 		return fmt.Errorf("refusing to clean %s: not empty and not a browsemd export", dir)
 	}
-	for _, entry := range entries {
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
-			return err
+	return nil
+}
+
+func replaceExport(stage, dst string) error {
+	info, err := os.Lstat(dst)
+	if errors.Is(err, fs.ErrNotExist) {
+		return os.Rename(stage, dst)
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("output path must be a directory")
+	}
+	backup, err := os.MkdirTemp(filepath.Dir(dst), ".browsemd-backup-")
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(backup); err != nil {
+		return err
+	}
+	if err := os.Rename(dst, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, dst); err != nil {
+		if restoreErr := os.Rename(backup, dst); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("restore previous output from %q: %w", backup, restoreErr))
 		}
+		return err
+	}
+	if err := os.RemoveAll(backup); err != nil {
+		return fmt.Errorf("remove previous output %q: %w", backup, err)
 	}
 	return nil
+}
+
+func mergeExport(stage, dst string) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer closeLogged(root, "output directory")
+	return filepath.WalkDir(stage, func(name string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(stage, name)
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return root.MkdirAll(rel, 0o755)
+		}
+		in, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		defer closeLogged(in, name)
+		out, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		return errors.Join(copyErr, out.Close())
+	})
 }
 
 // resolvePath returns an absolute path with symlinks resolved. The path need
@@ -134,9 +255,32 @@ func resolvePath(p string) (string, error) {
 
 // pathContains reports whether child is dir or lies beneath it. Both must be
 // absolute and cleaned.
-func pathContains(dir, child string) bool {
+func pathContains(dir, child string) (bool, error) {
 	rel, err := filepath.Rel(dir, child)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true, nil
+	}
+	info, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for {
+		childInfo, err := os.Stat(child)
+		if err == nil && os.SameFile(info, childInfo) {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, err
+		}
+		parent := filepath.Dir(child)
+		if parent == child {
+			return false, nil
+		}
+		child = parent
+	}
 }
 
 type exporter struct {
@@ -149,6 +293,7 @@ type exporter struct {
 // claim records that source produces the output file name, failing if a
 // different source already does, which would silently overwrite it.
 func (e *exporter) claim(name, source string) error {
+	name = strings.ToLower(name)
 	if other, ok := e.claimed[name]; ok && other != source {
 		return fmt.Errorf("%s and %s both produce %s", other, source, name)
 	}
@@ -263,14 +408,19 @@ func (e *exporter) image(name string) error {
 		return err
 	}
 	defer closeLogged(f, name)
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return err
-	}
 	if err := e.claim(name, name); err != nil {
 		return err
 	}
-	return e.write(name, data)
+	target := filepath.Join(e.out, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	out, err := os.Create(target)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, f)
+	return errors.Join(copyErr, out.Close())
 }
 
 // staticName maps a Markdown path to its exported HTML path.

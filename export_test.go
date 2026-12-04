@@ -114,11 +114,98 @@ func TestExportDoesNotOpenBrowser(t *testing.T) {
 }
 
 func TestExportCommandRequiresOutput(t *testing.T) {
-	cmd := newCommandWithOpener(nil)
-	cmd.SetArgs([]string{"export"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "output") {
-		t.Fatalf("error = %v, want missing output flag", err)
+	for _, args := range [][]string{{"export"}, {"export", "--output", ""}, {"--export", ""}} {
+		cmd := newCommandWithOpener(nil)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "output") {
+			t.Errorf("args %q: error = %v, want missing or empty output", args, err)
+		}
 	}
+}
+
+func TestExportCollisionKeepsExistingOutput(t *testing.T) {
+	for _, names := range [][]string{{"index.md"}, {"a.md", "a.markdown"}, {"a.md", "A.markdown"}} {
+		t.Run(strings.Join(names, "-"), func(t *testing.T) {
+			src := t.TempDir()
+			for _, name := range names {
+				writeFile(t, src, name, "# Example")
+			}
+			out := t.TempDir()
+			writeFile(t, out, "index.html", "original")
+			writeFile(t, out, exportMarker, "")
+			for _, clean := range []bool{false, true} {
+				if err := exportTo(t, src, out, exportOptions{Clean: clean}); err == nil {
+					t.Errorf("clean = %v: expected collision", clean)
+				}
+				if got := readOut(t, out, "index.html"); got != "original" {
+					t.Errorf("clean = %v: existing output changed", clean)
+				}
+			}
+		})
+	}
+}
+
+func TestExportRejectsOutputSymlinks(t *testing.T) {
+	src := t.TempDir()
+	out := filepath.Join(t.TempDir(), "site")
+	if err := os.Mkdir(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.html")
+	if err := os.WriteFile(outside, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(out, "index.html")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := exportTo(t, src, out, exportOptions{}); err == nil {
+		t.Error("expected error for output symlink outside directory")
+	}
+	data, err := os.ReadFile(outside)
+	if err != nil || string(data) != "original" {
+		t.Errorf("outside file = %q, error = %v", data, err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(src, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{alias, filepath.Join(alias, "site")} {
+		if err := exportTo(t, src, target, exportOptions{}); err == nil {
+			t.Errorf("expected error for output %q", target)
+		}
+	}
+}
+
+func TestCleanExportRejectsRepositoryRoot(t *testing.T) {
+	src := t.TempDir()
+	out := t.TempDir()
+	if err := os.Mkdir(filepath.Join(out, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, out, exportMarker, "")
+	writeFile(t, out, "important.txt", "keep")
+	if err := exportTo(t, src, out, exportOptions{Clean: true}); err == nil {
+		t.Fatal("expected error for Git repository root")
+	}
+	readOut(t, out, "important.txt")
+}
+
+func TestExportSubcommandClean(t *testing.T) {
+	src := t.TempDir()
+	out := filepath.Join(t.TempDir(), "site")
+	writeFile(t, src, "a.md", "# A")
+	for _, clean := range []bool{false, true} {
+		cmd := newCommandWithOpener(nil)
+		args := []string{"export", "--output", out, src}
+		if clean {
+			args = append(args, "--clean")
+		}
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readOut(t, out, "a.html")
 }
 
 func TestExportDirectoryIndexes(t *testing.T) {

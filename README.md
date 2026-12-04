@@ -56,6 +56,10 @@ document would stay published. Add `--clean` to empty the output directory
 first. It refuses to touch a non-empty directory that browsemd did not create
 (every export writes a `.browsemd-export` marker file), and it checks for
 overlap with the source before deleting anything.
+Export rendering is staged before touching the destination, so a rendering
+failure leaves existing output intact. Cleaning a Git repository root or a
+directory containing the current or home directory is refused. The output
+directory itself must not be a symlink.
 Exporting does not open a browser.
 The older `browsemd --export ./site /path/to/markdown` form is also supported.
 To browse a directory named `export`, specify it as `./export`.
