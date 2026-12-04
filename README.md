@@ -39,8 +39,11 @@ Writes a static copy of what the browser shows, ready to publish: each directory
 becomes `index.html`, each Markdown file becomes `.html` (relative links between
 Markdown files are rewritten to match), and images are copied. All links are
 relative, so the site works under any path. Live reload is omitted; Mermaid
-scripts are copied to `_browsemd/` when a diagram is used. The output directory
-must be outside the source directory.
+scripts are copied to `_browsemd/` when a diagram is used. The export fails if
+two sources would produce the same file (`a.md` and `a.markdown`, or an
+`index.md` beside a directory listing) or if the output and source directories
+overlap. Files that cannot be exported, such as Markdown over 10 MiB, are
+skipped and not linked. Existing files in the output directory are not removed.
 
 ## Rendering and file access
 

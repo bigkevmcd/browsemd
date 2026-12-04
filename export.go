@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -39,16 +40,16 @@ func runExport(dir, out string) error {
 // and images are copied. All links are relative so the site can be hosted
 // under any path.
 func exportSite(root *os.Root, out string) error {
-	src, err := filepath.Abs(root.Name())
+	src, err := resolvePath(root.Name())
 	if err != nil {
 		return err
 	}
-	dst, err := filepath.Abs(out)
+	dst, err := resolvePath(out)
 	if err != nil {
 		return err
 	}
-	if rel, err := filepath.Rel(src, dst); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return errors.New("output directory must not be inside the source directory")
+	if pathContains(src, dst) || pathContains(dst, src) {
+		return errors.New("output and source directories must not overlap")
 	}
 	e := &exporter{
 		browser: &browser{root: root, markdown: newMarkdown(true), static: true},
@@ -67,10 +68,52 @@ func exportSite(root *os.Root, out string) error {
 	return nil
 }
 
+// resolvePath returns an absolute path with symlinks resolved. The path need
+// not exist: the nearest existing ancestor is resolved and the rest appended.
+func resolvePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	existing, rest := abs, ""
+	for {
+		resolved, err := filepath.EvalSymlinks(existing)
+		if err == nil {
+			return filepath.Join(resolved, rest), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || filepath.Dir(existing) == existing {
+			return "", err
+		}
+		rest = filepath.Join(filepath.Base(existing), rest)
+		existing = filepath.Dir(existing)
+	}
+}
+
+// pathContains reports whether child is dir or lies beneath it. Both must be
+// absolute and cleaned.
+func pathContains(dir, child string) bool {
+	rel, err := filepath.Rel(dir, child)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 type exporter struct {
 	*browser
 	out     string
 	mermaid bool
+	claimed map[string]string // output name -> source it was produced from
+}
+
+// claim records that source produces the output file name, failing if a
+// different source already does, which would silently overwrite it.
+func (e *exporter) claim(name, source string) error {
+	if other, ok := e.claimed[name]; ok && other != source {
+		return fmt.Errorf("%s and %s both produce %s", other, source, name)
+	}
+	if e.claimed == nil {
+		e.claimed = make(map[string]string)
+	}
+	e.claimed[name] = source
+	return nil
 }
 
 func (e *exporter) write(name string, data []byte) error {
@@ -81,7 +124,10 @@ func (e *exporter) write(name string, data []byte) error {
 	return os.WriteFile(target, data, 0o644)
 }
 
-func (e *exporter) page(name string, p page) error {
+func (e *exporter) page(name, source string, p page) error {
+	if err := e.claim(name, source); err != nil {
+		return err
+	}
 	var buf bytes.Buffer
 	if err := pageTemplate.Execute(&buf, p); err != nil {
 		return fmt.Errorf("render page %q: %w", name, err)
@@ -99,7 +145,7 @@ func (e *exporter) dir(name string) error {
 	if err != nil {
 		return err
 	}
-	if err := e.page(path.Join(name, "index.html"), e.directoryPage(name, items)); err != nil {
+	if err := e.page(path.Join(name, "index.html"), name+"/ (directory listing)", e.directoryPage(name, items)); err != nil {
 		return err
 	}
 	for _, item := range items {
@@ -158,7 +204,7 @@ func (e *exporter) markdownFile(name string) error {
 		return fmt.Errorf("render %q: %w", name, err)
 	}
 	e.mermaid = e.mermaid || p.Mermaid
-	return e.page(staticName(name), p)
+	return e.page(staticName(name), name, p)
 }
 
 func (e *exporter) image(name string) error {
@@ -176,6 +222,9 @@ func (e *exporter) image(name string) error {
 	defer f.Close()
 	data, err := io.ReadAll(f)
 	if err != nil {
+		return err
+	}
+	if err := e.claim(name, name); err != nil {
 		return err
 	}
 	return e.write(name, data)

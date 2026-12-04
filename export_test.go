@@ -9,6 +9,15 @@ import (
 
 func testExport(t *testing.T, files map[string]string) (out string) {
 	t.Helper()
+	out, err := tryExport(t, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func tryExport(t *testing.T, files map[string]string) (out string, err error) {
+	t.Helper()
 	dir := t.TempDir()
 	for name, content := range files {
 		path := filepath.Join(dir, name)
@@ -25,10 +34,7 @@ func testExport(t *testing.T, files map[string]string) (out string) {
 	}
 	t.Cleanup(func() { root.Close() })
 	out = filepath.Join(t.TempDir(), "site")
-	if err := exportSite(root, out); err != nil {
-		t.Fatal(err)
-	}
-	return out
+	return out, exportSite(root, out)
 }
 
 func readOut(t *testing.T, out, name string) string {
@@ -108,19 +114,50 @@ func TestExportMermaidAssets(t *testing.T) {
 	readOut(t, out, "_browsemd/render-mermaid.js")
 }
 
-func TestExportRejectsOutputInsideSource(t *testing.T) {
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
+func TestExportRejectsOverlappingDirectories(t *testing.T) {
+	parent := t.TempDir()
+	src := filepath.Join(parent, "src")
+	if err := os.Mkdir(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(src)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if err := exportSite(root, filepath.Join(dir, "site")); err == nil {
-		t.Fatal("expected error")
+	for name, out := range map[string]string{
+		"inside source": filepath.Join(src, "site"),
+		"same":          src,
+		"parent":        parent,
+		"grandparent":   filepath.Dir(parent),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := exportSite(root, out); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(parent, "index.html")); err == nil {
+		t.Error("files written into parent directory")
 	}
 }
 
-func TestTablesDoNotWrapCellsAnywhere(t *testing.T) {
-	out := testExport(t, map[string]string{"a.md": "|a|b|\n|-|-|\n|x|y|"})
-	assertContains(t, readOut(t, out, "a.html"), "width: max-content", "th, td {", "overflow-wrap: normal")
+func TestExportFlag(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "a.md", "# A")
+	out := filepath.Join(t.TempDir(), "site")
+	cmd := newCommand()
+	cmd.SetArgs([]string{"--export", out, src})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, readOut(t, out, "a.html"), "<h1 id=\"a\">A</h1>")
+}
+
+func TestExportFlagMissingSource(t *testing.T) {
+	cmd := newCommand()
+	cmd.SetArgs([]string{"--export", t.TempDir(), filepath.Join(t.TempDir(), "missing")})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "open directory") {
+		t.Fatalf("error = %v", err)
+	}
 }

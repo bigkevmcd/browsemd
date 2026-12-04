@@ -88,3 +88,25 @@ func TestUnreadablePaths(t *testing.T) {
 		t.Errorf("fingerprint of unreadable directory = %q", got)
 	}
 }
+
+func TestExportSkipsAndDoesNotLinkFIFOs(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "a.md", "# A")
+	if err := syscall.Mkfifo(filepath.Join(dir, "pipe.md"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	out := filepath.Join(t.TempDir(), "site")
+	if err := exportSite(root, out); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"index.html", "a.html"} {
+		if page := readOut(t, out, name); strings.Contains(page, "pipe.html") {
+			t.Errorf("%s links to FIFO", name)
+		}
+	}
+}

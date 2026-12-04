@@ -327,6 +327,9 @@ func (b *browser) documentLinks(current string) ([]documentLink, error) {
 			continue
 		}
 		name := path.Join(dir, item.Name())
+		if b.static && !b.exportable(name) {
+			continue
+		}
 		title, err := b.titleFor(name, item.Name())
 		if isEscapeError(err) {
 			continue
@@ -522,6 +525,9 @@ func (b *browser) directoryPage(name string, items []fs.DirEntry) page {
 		if isHiddenName(item.Name()) {
 			continue
 		}
+		if b.static && isMarkdown(item.Name()) && !b.exportable(path.Join(name, item.Name())) {
+			continue
+		}
 		if item.IsDir() || isMarkdown(item.Name()) {
 			u := fileURL(path.Join(name, item.Name()), item.IsDir())
 			if b.static {
@@ -532,6 +538,13 @@ func (b *browser) directoryPage(name string, items []fs.DirEntry) page {
 	}
 	slices.SortFunc(p.Entries, compareEntries)
 	return p
+}
+
+// exportable reports whether the Markdown file name can be exported: a
+// regular file within the size limit that stays inside the root.
+func (b *browser) exportable(name string) bool {
+	info, err := b.root.Stat(name)
+	return err == nil && info.Mode().IsRegular() && info.Size() <= maxMarkdownSize
 }
 
 // documentURL is the sidebar link from the document current to sibling file.
