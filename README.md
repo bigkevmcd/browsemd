@@ -43,7 +43,14 @@ scripts are copied to `_browsemd/` when a diagram is used. The export fails if
 two sources would produce the same file (`a.md` and `a.markdown`, or an
 `index.md` beside a directory listing) or if the output and source directories
 overlap. Files that cannot be exported, such as Markdown over 10 MiB, are
-skipped and not linked. Existing files in the output directory are not removed.
+skipped and not linked. Links to directories (`sub`, `sub/`) point at the
+exported `index.html`.
+
+Existing files in the output directory are kept, so a deleted or renamed
+document would stay published. Add `--clean` to empty the output directory
+first. It refuses to touch a non-empty directory that browsemd did not create
+(every export writes a `.browsemd-export` marker file), and it checks for
+overlap with the source before deleting anything.
 
 ## Rendering and file access
 

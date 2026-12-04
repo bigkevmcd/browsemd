@@ -22,13 +22,22 @@ import (
 // leading dot because many static hosts ignore dot-directories.
 const staticAssetsDir = "_browsemd"
 
-func runExport(dir, out string) error {
+// exportMarker is written to every export so that --clean can recognise a
+// directory it is safe to empty.
+const exportMarker = ".browsemd-export"
+
+type exportOptions struct {
+	// Clean removes the previous export from the output directory first.
+	Clean bool
+}
+
+func runExport(dir, out string, opts exportOptions) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("open directory: %w", err)
 	}
 	defer root.Close()
-	if err := exportSite(root, out); err != nil {
+	if err := exportSite(root, out, opts); err != nil {
 		return err
 	}
 	log.Printf("Exported %s to %s", root.Name(), out)
@@ -39,7 +48,7 @@ func runExport(dir, out string) error {
 // static files: directories become index.html, Markdown files become .html,
 // and images are copied. All links are relative so the site can be hosted
 // under any path.
-func exportSite(root *os.Root, out string) error {
+func exportSite(root *os.Root, out string, opts exportOptions) error {
 	src, err := resolvePath(root.Name())
 	if err != nil {
 		return err
@@ -51,10 +60,20 @@ func exportSite(root *os.Root, out string) error {
 	if pathContains(src, dst) || pathContains(dst, src) {
 		return errors.New("output and source directories must not overlap")
 	}
-	e := &exporter{
-		browser: &browser{root: root, markdown: newMarkdown(true), static: true},
-		out:     dst,
+	if opts.Clean {
+		if err := cleanOutput(dst); err != nil {
+			return err
+		}
 	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dst, exportMarker), nil, 0o644); err != nil {
+		return err
+	}
+	b := &browser{root: root, static: true}
+	b.markdown = newMarkdown(true, b.isDirectory)
+	e := &exporter{browser: b, out: dst}
 	if err := e.dir("."); err != nil {
 		return err
 	}
@@ -63,6 +82,30 @@ func exportSite(root *os.Root, out string) error {
 			if err := e.write(path.Join(staticAssetsDir, name), data); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// cleanOutput empties dir if it is missing, empty, or a previous export. Any
+// other directory is refused so that a mistyped path cannot delete real data.
+func cleanOutput(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, exportMarker)); err != nil {
+		return fmt.Errorf("refusing to clean %s: not empty and not a browsemd export", dir)
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -257,24 +300,53 @@ func relativeRoot(name string, dir bool) string {
 	return strings.Repeat("../", depth)
 }
 
-// linkRewriter points relative Markdown links at the exported .html files.
-type linkRewriter struct{}
+// docDirKey carries the directory of the document being rendered, so link
+// rewriting can resolve relative destinations.
+var docDirKey = parser.NewContextKey()
 
-func (linkRewriter) Transform(doc *ast.Document, reader text.Reader, pc parser.Context) {
+// isDirectory reports whether name is a visible directory inside the root.
+func (b *browser) isDirectory(name string) bool {
+	if !fs.ValidPath(name) {
+		return false
+	}
+	for component := range strings.SplitSeq(name, "/") {
+		if component != "." && isHiddenName(component) {
+			return false
+		}
+	}
+	info, err := b.root.Stat(name)
+	return err == nil && info.IsDir()
+}
+
+// linkRewriter points relative links at the exported files: Markdown files
+// become .html and directories become their index.html.
+type linkRewriter struct {
+	isDir func(name string) bool
+}
+
+func (l linkRewriter) Transform(doc *ast.Document, reader text.Reader, pc parser.Context) {
+	docDir, _ := pc.Get(docDirKey).(string)
 	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if link, ok := n.(*ast.Link); ok && entering {
-			link.Destination = rewriteLink(link.Destination)
+			link.Destination = rewriteLink(link.Destination, docDir, l.isDir)
 		}
 		return ast.WalkContinue, nil
 	})
 }
 
-func rewriteLink(dest []byte) []byte {
+func rewriteLink(dest []byte, docDir string, isDir func(string) bool) []byte {
 	u, err := url.Parse(string(dest))
-	if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" || strings.HasPrefix(u.Path, "/") || !isMarkdown(u.Path) {
+	if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" || strings.HasPrefix(u.Path, "/") {
 		return dest
 	}
-	u.Path = staticName(u.Path)
+	switch {
+	case isMarkdown(u.Path):
+		u.Path = staticName(u.Path)
+	case docDir != "" && isDir != nil && isDir(path.Join(docDir, u.Path)):
+		u.Path = path.Join(u.Path, "index.html")
+	default:
+		return dest
+	}
 	u.RawPath = ""
 	return []byte(u.String())
 }

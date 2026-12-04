@@ -34,7 +34,7 @@ func tryExport(t *testing.T, files map[string]string) (out string, err error) {
 	}
 	t.Cleanup(func() { root.Close() })
 	out = filepath.Join(t.TempDir(), "site")
-	return out, exportSite(root, out)
+	return out, exportSite(root, out, exportOptions{})
 }
 
 func readOut(t *testing.T, out, name string) string {
@@ -132,7 +132,7 @@ func TestExportRejectsOverlappingDirectories(t *testing.T) {
 		"grandparent":   filepath.Dir(parent),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := exportSite(root, out); err == nil {
+			if err := exportSite(root, out, exportOptions{}); err == nil {
 				t.Fatal("expected error")
 			}
 		})
@@ -158,6 +158,86 @@ func TestExportFlagMissingSource(t *testing.T) {
 	cmd := newCommand()
 	cmd.SetArgs([]string{"--export", t.TempDir(), filepath.Join(t.TempDir(), "missing")})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "open directory") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestExportRewritesDirectoryLinks(t *testing.T) {
+	out := testExport(t, map[string]string{
+		"a.md":     "[d](sub) [e](sub/) [f](.) [g](sub#x) [missing](nope)",
+		"sub/s.md": "[up](..) [self](../sub/)",
+	})
+	assertContains(t, readOut(t, out, "a.html"),
+		`href="sub/index.html"`, `href="sub/index.html"`, `href="index.html"`, `href="sub/index.html#x"`, `href="nope"`)
+	assertContains(t, readOut(t, out, "sub/s.html"), `href="../index.html"`, `href="../sub/index.html"`)
+}
+
+func exportTo(t *testing.T, src, out string, opts exportOptions) error {
+	t.Helper()
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	return exportSite(root, out, opts)
+}
+
+func TestExportCleanRemovesStaleFiles(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "a.md", "# A")
+	out := filepath.Join(t.TempDir(), "site")
+	if err := exportTo(t, src, out, exportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, out, "stale.html", "old")
+	if err := exportTo(t, src, out, exportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	readOut(t, out, "stale.html") // kept without Clean
+	if err := exportTo(t, src, out, exportOptions{Clean: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "stale.html")); err == nil {
+		t.Error("stale file kept")
+	}
+	readOut(t, out, "a.html")
+}
+
+func TestExportCleanRefusesUnmarkedDirectory(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "a.md", "# A")
+	out := t.TempDir()
+	writeFile(t, out, "precious.txt", "keep")
+	if err := exportTo(t, src, out, exportOptions{Clean: true}); err == nil {
+		t.Fatal("expected error")
+	}
+	readOut(t, out, "precious.txt")
+}
+
+func TestExportCleanAllowsEmptyDirectory(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "a.md", "# A")
+	out := t.TempDir()
+	if err := exportTo(t, src, out, exportOptions{Clean: true}); err != nil {
+		t.Fatal(err)
+	}
+	readOut(t, out, "a.html")
+}
+
+func TestExportCleanChecksOverlapBeforeDeleting(t *testing.T) {
+	src := t.TempDir()
+	writeFile(t, src, "a.md", "# A")
+	writeFile(t, src, exportMarker, "")
+	if err := exportTo(t, src, src, exportOptions{Clean: true}); err == nil {
+		t.Fatal("expected error")
+	}
+	readOut(t, src, "a.md")
+}
+
+func TestExportCleanRequiresExport(t *testing.T) {
+	cmd := newCommand()
+	cmd.SetArgs([]string{"--clean", t.TempDir()})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--export") {
 		t.Fatalf("error = %v", err)
 	}
 }

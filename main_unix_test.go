@@ -101,7 +101,7 @@ func TestExportSkipsAndDoesNotLinkFIFOs(t *testing.T) {
 	}
 	defer root.Close()
 	out := filepath.Join(t.TempDir(), "site")
-	if err := exportSite(root, out); err != nil {
+	if err := exportSite(root, out, exportOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"index.html", "a.html"} {

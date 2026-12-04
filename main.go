@@ -43,6 +43,7 @@ func main() {
 
 func newCommand() *cobra.Command {
 	var addr, export string
+	var clean bool
 	cmd := &cobra.Command{
 		Use:           "browsemd [directory]",
 		Short:         "Browse and render a directory of Markdown files",
@@ -54,8 +55,11 @@ func newCommand() *cobra.Command {
 			if len(args) == 1 {
 				dir = args[0]
 			}
+			if clean && export == "" {
+				return errors.New("--clean requires --export")
+			}
 			if export != "" {
-				return runExport(dir, export)
+				return runExport(dir, export, exportOptions{Clean: clean})
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -64,6 +68,7 @@ func newCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
 	cmd.Flags().StringVar(&export, "export", "", "write a static HTML site to this directory instead of serving")
+	cmd.Flags().BoolVar(&clean, "clean", false, "with --export, first remove the previous export from the output directory")
 	return cmd
 }
 
@@ -121,15 +126,15 @@ type browser struct {
 }
 
 func newBrowser(root *os.Root) *browser {
-	return &browser{root: root, markdown: newMarkdown(false)}
+	return &browser{root: root, markdown: newMarkdown(false, nil)}
 }
 
 // newMarkdown builds the renderer. When static, relative links to Markdown
-// files are rewritten to point at the exported .html files.
-func newMarkdown(static bool) goldmark.Markdown {
+// files and directories are rewritten to point at the exported .html files.
+func newMarkdown(static bool, isDir func(string) bool) goldmark.Markdown {
 	parserOptions := []parser.Option{parser.WithAutoHeadingID()}
 	if static {
-		parserOptions = append(parserOptions, parser.WithASTTransformers(util.Prioritized(linkRewriter{}, 100)))
+		parserOptions = append(parserOptions, parser.WithASTTransformers(util.Prioritized(linkRewriter{isDir: isDir}, 100)))
 	}
 	return goldmark.New(
 		goldmark.WithExtensions(extension.GFM, highlighting.NewHighlighting(
@@ -583,7 +588,9 @@ func (b *browser) serveMarkdown(w http.ResponseWriter, r *http.Request, name str
 
 func (b *browser) markdownPage(name string, source []byte) (page, error) {
 	var rendered bytes.Buffer
-	if err := b.markdown.Convert(source, &rendered); err != nil {
+	ctx := parser.NewContext()
+	ctx.Set(docDirKey, path.Dir(name))
+	if err := b.markdown.Convert(source, &rendered, parser.WithContext(ctx)); err != nil {
 		return page{}, err
 	}
 	p := page{Title: name, Parent: parentURL(name), Home: "/", Assets: "/.browsemd/"}
