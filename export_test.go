@@ -87,34 +87,26 @@ func TestExportSidebarAndNavigationAreRelative(t *testing.T) {
 }
 
 func TestExportDoesNotOpenBrowser(t *testing.T) {
-	for _, mode := range []string{"command", "flag"} {
-		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
-			writeFile(t, dir, "a.md", "# A")
-			out := filepath.Join(t.TempDir(), "site")
-			opened := false
-			cmd := newCommandWithOpener(func(string) error {
-				opened = true
-				return nil
-			})
-			if mode == "command" {
-				cmd.SetArgs([]string{"export", dir, "--output", out})
-			} else {
-				cmd.SetArgs([]string{"--export", out, dir})
-			}
-			if err := cmd.Execute(); err != nil {
-				t.Fatal(err)
-			}
-			if opened {
-				t.Error("export opened the browser")
-			}
-			assertContains(t, readOut(t, out, "a.html"), "<h1")
-		})
+	dir := t.TempDir()
+	writeFile(t, dir, "a.md", "# A")
+	out := filepath.Join(t.TempDir(), "site")
+	opened := false
+	cmd := newCommandWithOpener(func(string) error {
+		opened = true
+		return nil
+	})
+	cmd.SetArgs([]string{"export", dir, "--output", out})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
 	}
+	if opened {
+		t.Error("export opened the browser")
+	}
+	assertContains(t, readOut(t, out, "a.html"), "<h1")
 }
 
 func TestExportCommandRequiresOutput(t *testing.T) {
-	for _, args := range [][]string{{"export"}, {"export", "--output", ""}, {"--export", ""}} {
+	for _, args := range [][]string{{"export"}, {"export", "--output", ""}} {
 		cmd := newCommandWithOpener(nil)
 		cmd.SetArgs(args)
 		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "output") {
@@ -264,21 +256,21 @@ func TestExportRejectsOverlappingDirectories(t *testing.T) {
 	}
 }
 
-func TestExportFlag(t *testing.T) {
+func TestExportCommand(t *testing.T) {
 	src := t.TempDir()
 	writeFile(t, src, "a.md", "# A")
 	out := filepath.Join(t.TempDir(), "site")
 	cmd := newCommand()
-	cmd.SetArgs([]string{"--export", out, src})
+	cmd.SetArgs([]string{"export", "--output", out, src})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
 	assertContains(t, readOut(t, out, "a.html"), "<h1 id=\"a\">A</h1>")
 }
 
-func TestExportFlagMissingSource(t *testing.T) {
+func TestExportCommandMissingSource(t *testing.T) {
 	cmd := newCommand()
-	cmd.SetArgs([]string{"--export", t.TempDir(), filepath.Join(t.TempDir(), "missing")})
+	cmd.SetArgs([]string{"export", "--output", t.TempDir(), filepath.Join(t.TempDir(), "missing")})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "open directory") {
 		t.Fatalf("error = %v", err)
 	}
@@ -354,12 +346,4 @@ func TestExportCleanChecksOverlapBeforeDeleting(t *testing.T) {
 		t.Fatal("expected error")
 	}
 	readOut(t, src, "a.md")
-}
-
-func TestExportCleanRequiresExport(t *testing.T) {
-	cmd := newCommand()
-	cmd.SetArgs([]string{"--clean", t.TempDir()})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--export") {
-		t.Fatalf("error = %v", err)
-	}
 }

@@ -48,8 +48,8 @@ func newCommand() *cobra.Command {
 }
 
 func newCommandWithOpener(opener func(string) error) *cobra.Command {
-	var addr, export string
-	var clean, noOpen bool
+	var addr string
+	var noOpen bool
 	cmd := &cobra.Command{
 		Use:           "browsemd [directory]",
 		Short:         "Browse and render a directory of Markdown files",
@@ -61,15 +61,6 @@ func newCommandWithOpener(opener func(string) error) *cobra.Command {
 			if len(args) == 1 {
 				dir = args[0]
 			}
-			if clean && !cmd.Flags().Changed("export") {
-				return errors.New("--clean requires --export")
-			}
-			if cmd.Flags().Changed("export") {
-				if export == "" {
-					return errors.New("output directory must not be empty")
-				}
-				return runExport(dir, export, exportOptions{Clean: clean})
-			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			open := opener
@@ -80,10 +71,9 @@ func newCommandWithOpener(opener func(string) error) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
-	cmd.Flags().StringVar(&export, "export", "", "write a static HTML site to this directory instead of serving")
-	cmd.Flags().BoolVar(&clean, "clean", false, "with --export, first remove the previous export from the output directory")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "Do not open the browser automatically")
 	var output string
+	var clean bool
 	exportCmd := &cobra.Command{
 		Use:   "export [directory]",
 		Short: "Export a static HTML site",
