@@ -606,3 +606,13 @@ func TestLiveReload(t *testing.T) {
 		t.Errorf("POST version = %d", w.Code)
 	}
 }
+
+func TestAddrDefaultsToLoopbackEphemeralPort(t *testing.T) {
+	flag := newCommand().Flags().Lookup("addr")
+	if flag == nil {
+		t.Fatal("no --addr flag")
+	}
+	if flag.DefValue != "127.0.0.1:0" {
+		t.Errorf("--addr default = %q, want %q", flag.DefValue, "127.0.0.1:0")
+	}
+}

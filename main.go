@@ -70,7 +70,7 @@ func newCommandWithOpener(opener func(string) error) *cobra.Command {
 			return run(ctx, dir, addr, open)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
+	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:0", "HTTP listen address (port 0 picks a free port)")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "Do not open the browser automatically")
 	var output string
 	var clean bool

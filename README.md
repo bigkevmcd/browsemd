@@ -31,7 +31,8 @@ go build -o browsemd .
 
 The CLI is built with [Cobra](https://github.com/spf13/cobra). Flags can appear
 before or after the directory argument. Use `--help` for usage or
-`--addr 127.0.0.1:0` to let the OS choose a free port; the actual URL is printed
+`--addr` to override the listen address (default `127.0.0.1:0`, which lets the
+OS choose a free port); the actual URL is printed
 at startup. Stop with Ctrl-C.
 
 ## Static export
