@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func closeTest(t *testing.T, c io.Closer) {
@@ -389,5 +392,36 @@ func TestFingerprintOfMissingPath(t *testing.T) {
 	b, _ := testBrowser(t)
 	if got := b.fingerprint("missing/x.md"); got != "gone" {
 		t.Errorf("fingerprint = %q", got)
+	}
+}
+
+func TestStartURL(t *testing.T) {
+	const base = "http://127.0.0.1:1234"
+	withReadme := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withReadme, "README.md"), []byte("# Hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readmeDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(readmeDir, "README.md"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		dir  string
+		want string
+	}{
+		"no readme":          {t.TempDir(), base},
+		"readme":             {withReadme, base + "/README.md"},
+		"readme is a folder": {readmeDir, base},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, err := os.OpenRoot(tc.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeTest(t, root)
+			if diff := cmp.Diff(tc.want, startURL(root, base)); diff != "" {
+				t.Errorf("startURL mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

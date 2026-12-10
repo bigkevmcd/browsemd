@@ -10,7 +10,8 @@ A local, on-demand Markdown browser written in Go.
 go run . /path/to/markdown
 ```
 
-The server opens in your default browser automatically. Use `--no-open` to
+The server opens in your default browser automatically, starting at `README.md`
+if the directory has one. Use `--no-open` to
 disable this, or open the printed URL manually if the browser cannot be opened.
 The directory defaults to the current directory. Browse subdirectories and
 select a `.md` or `.markdown` file to render

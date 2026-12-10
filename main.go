@@ -111,7 +111,7 @@ func run(ctx context.Context, dir, addr string, opener func(string) error) error
 		return fmt.Errorf("listen: %w", err)
 	}
 	if opener != nil && ctx.Err() == nil {
-		url := listenerURL(listener.Addr())
+		url := startURL(root, listenerURL(listener.Addr()))
 		go func() {
 			if err := opener(url); err != nil {
 				log.Printf("Could not open browser: %v", err)
@@ -119,6 +119,16 @@ func run(ctx context.Context, dir, addr string, opener func(string) error) error
 		}()
 	}
 	return serve(ctx, root, listener)
+}
+
+// startURL returns the page to open first: the README.md in root if there is
+// one, otherwise the base URL.
+func startURL(root *os.Root, base string) string {
+	const readme = "README.md"
+	if info, err := root.Stat(readme); err == nil && info.Mode().IsRegular() {
+		return base + "/" + readme
+	}
+	return base
 }
 
 func listenerURL(addr net.Addr) string {
