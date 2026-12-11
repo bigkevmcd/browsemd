@@ -97,3 +97,14 @@ To browse a directory named `export`, specify it as `./export`.
 ```sh
 go test ./...
 ```
+
+## Releases
+
+Releases are built with [GoReleaser](https://goreleaser.com/) for Linux, macOS,
+and Windows on amd64 and arm64. Create and push a version tag to publish a
+release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
