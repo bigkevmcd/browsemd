@@ -629,3 +629,28 @@ func TestVersionFlag(t *testing.T) {
 		t.Errorf("output %q missing %q", output.String(), want)
 	}
 }
+
+func TestEmbeddedScriptsAreCacheable(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "a.md", "# A")
+	for _, asset := range []string{"/.browsemd/mermaid.min.js", "/.browsemd/render-mermaid.js", "/.browsemd/live-reload.js"} {
+		w := request(b, http.MethodGet, asset)
+		etag := w.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("%s: no ETag", asset)
+		}
+		if cc := w.Header().Get("Cache-Control"); cc == "" || strings.Contains(cc, "no-store") {
+			t.Errorf("%s: Cache-Control = %q, want a cacheable policy", asset, cc)
+		}
+		req := httptest.NewRequest(http.MethodGet, asset, nil)
+		req.Header.Set("If-None-Match", etag)
+		w = httptest.NewRecorder()
+		b.ServeHTTP(w, req)
+		if w.Code != http.StatusNotModified || w.Body.Len() != 0 {
+			t.Errorf("%s: conditional GET = %d with %d bytes, want 304 and no body", asset, w.Code, w.Body.Len())
+		}
+	}
+	if cc := request(b, http.MethodGet, "/a.md").Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("page Cache-Control = %q, want no-store", cc)
+	}
+}

@@ -114,3 +114,22 @@ func TestExportSkipsAndDoesNotLinkFIFOs(t *testing.T) {
 		}
 	}
 }
+
+func TestSidebarCacheHitDoesNotOpenFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for root")
+	}
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "a.md", "# A")
+	writeFile(t, dir, "b.md", "# Bee")
+	request(b, http.MethodGet, "/a.md")
+	// An unreadable file can only keep its title if the cache is consulted
+	// before the file is opened.
+	if err := os.Chmod(filepath.Join(dir, "b.md"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "b.md"), 0o644) })
+	if body := request(b, http.MethodGet, "/a.md").Body.String(); !strings.Contains(body, "Bee") {
+		t.Error("cached sidebar title was lost because the file was opened")
+	}
+}

@@ -359,18 +359,26 @@ func (e *exporter) dir(name string) error {
 	return nil
 }
 
-// regularSource reads name if it is a regular file within the size limit.
-// ok is false when the file should be skipped.
-func (e *exporter) regularSource(name string) (data []byte, ok bool, err error) {
-	info, err := e.root.Stat(name)
+// openRegular opens name if it is a regular file. Stat comes first because
+// opening a FIFO would block indefinitely. ok is false, with no error, when
+// name is not a regular file.
+func (b *browser) openRegular(name string) (f *os.File, ok bool, err error) {
+	info, err := b.root.Stat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false, err
+	}
+	f, err = b.root.Open(name)
 	if err != nil {
 		return nil, false, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, false, nil
-	}
-	f, err := e.root.Open(name)
-	if err != nil {
+	return f, true, nil
+}
+
+// regularSource reads name if it is a regular file within the size limit.
+// ok is false when the file should be skipped.
+func (e *exporter) regularSource(name string) (data []byte, ok bool, err error) {
+	f, ok, err := e.openRegular(name)
+	if err != nil || !ok {
 		return nil, false, err
 	}
 	defer closeLogged(f, name)
@@ -396,15 +404,8 @@ func (e *exporter) markdownFile(name string) error {
 }
 
 func (e *exporter) image(name string) error {
-	info, err := e.root.Stat(name)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return nil
-	}
-	f, err := e.root.Open(name)
-	if err != nil {
+	f, ok, err := e.openRegular(name)
+	if err != nil || !ok {
 		return err
 	}
 	defer closeLogged(f, name)
@@ -456,13 +457,8 @@ var docDirKey = parser.NewContextKey()
 
 // isDirectory reports whether name is a visible directory inside the root.
 func (b *browser) isDirectory(name string) bool {
-	if !fs.ValidPath(name) {
+	if !isVisiblePath(name) {
 		return false
-	}
-	for component := range strings.SplitSeq(name, "/") {
-		if component != "." && isHiddenName(component) {
-			return false
-		}
 	}
 	info, err := b.root.Stat(name)
 	return err == nil && info.IsDir()

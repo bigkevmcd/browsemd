@@ -98,6 +98,17 @@ To browse a directory named `export`, specify it as `./export`.
 go test ./...
 ```
 
+## TODO
+
+- **Live-reload polling.** Each open tab recomputes a directory fingerprint
+  (a `ReadDir`, a `Stat` per entry and a SHA-256) every second. Share one
+  watcher per directory between tabs, ideally with `fsnotify`, or at least one
+  shared poller.
+- **Export sidebar.** Exporting rebuilds each page's sidebar from the directory
+  listing, which costs a `Stat` per sibling per page (O(n²) per directory). Build
+  the sidebar once per directory and reuse it, then consider rendering pages
+  with a bounded worker pool.
+
 ## Releases
 
 Releases are built with [GoReleaser](https://goreleaser.com/) for Linux and macOS

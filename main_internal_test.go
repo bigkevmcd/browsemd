@@ -425,3 +425,61 @@ func TestStartURL(t *testing.T) {
 		})
 	}
 }
+
+func TestSyntaxCSSIsComputedOnce(t *testing.T) {
+	first, err := syntaxCSS()
+	if err != nil || first == "" {
+		t.Fatalf("syntaxCSS() = %d bytes, %v", len(first), err)
+	}
+	if allocs := testing.AllocsPerRun(10, func() { _, _ = syntaxCSS() }); allocs != 0 {
+		t.Errorf("syntaxCSS allocates %v times per call, want 0", allocs)
+	}
+}
+
+func TestIsVisiblePath(t *testing.T) {
+	for name, want := range map[string]bool{
+		".":          true,
+		"a.md":       true,
+		"dir/a.md":   true,
+		"./a.md":     false, // not a clean path
+		"../a.md":    false,
+		"/a.md":      false,
+		".hidden":    false,
+		"dir/.git/x": false,
+		"a\\b.md":    false,
+		"dir/a\\b":   false,
+		"":           false,
+	} {
+		if got := isVisiblePath(name); got != want {
+			t.Errorf("isVisiblePath(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestOpenRegular(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	b := &browser{root: root}
+
+	f, ok, err := b.openRegular("a.md")
+	if err != nil || !ok || f == nil {
+		t.Fatalf("openRegular(a.md) = %v, %v, %v", f, ok, err)
+	}
+	_ = f.Close()
+	if f, ok, err := b.openRegular("sub"); err != nil || ok || f != nil {
+		t.Errorf("openRegular(sub) = %v, %v, %v, want nil, false, nil", f, ok, err)
+	}
+	if _, ok, err := b.openRegular("missing.md"); err == nil || ok {
+		t.Errorf("openRegular(missing.md) = %v, %v, want an error", ok, err)
+	}
+}
