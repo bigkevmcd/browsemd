@@ -24,7 +24,8 @@ builds:
 archives:
   - formats:
       - tar.gz
-    mod_timestamp: "{{ .CommitTimestamp }}"
+    builds_info:
+      mtime: "{{ .CommitDate }}"
 
 checksum:
   name_template: "checksums.txt"
