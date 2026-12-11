@@ -100,11 +100,27 @@ go test ./...
 
 ## Releases
 
-Releases are built with [GoReleaser](https://goreleaser.com/) for Linux, macOS,
-and Windows on amd64 and arm64. Create and push a version tag to publish a
+Releases are built with [GoReleaser](https://goreleaser.com/) for Linux and macOS
+on amd64 and arm64. Create and push a version tag to publish a
 release:
 
 ```sh
 git tag v0.1.0
 git push origin v0.1.0
 ```
+
+### Verifying a release
+
+Each release includes `checksums.txt`, signed with
+[cosign](https://github.com/sigstore/cosign) using keyless signing from the
+release workflow, and an SBOM for each archive. To verify a download:
+
+```sh
+cosign verify-blob checksums.txt \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp 'https://github.com/bigkevmcd/browsemd/\.github/workflows/release\.yml@.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum -c checksums.txt --ignore-missing
+```
+
+`browsemd --version` prints the release version.

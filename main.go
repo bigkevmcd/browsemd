@@ -39,6 +39,9 @@ import (
 	"github.com/yuin/goldmark/util"
 )
 
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
 	cobra.CheckErr(newCommand().ExecuteContext(context.Background()))
 }
@@ -56,6 +59,7 @@ func newCommandWithOpener(opener func(string) error) *cobra.Command {
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		Version:       version,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir := "."
 			if len(args) == 1 {

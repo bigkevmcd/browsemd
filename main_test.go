@@ -616,3 +616,16 @@ func TestAddrDefaultsToLoopbackEphemeralPort(t *testing.T) {
 		t.Errorf("--addr default = %q, want %q", flag.DefValue, "127.0.0.1:0")
 	}
 }
+
+func TestVersionFlag(t *testing.T) {
+	cmd := newCommand()
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetArgs([]string{"--version"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if want := "browsemd version " + version; !strings.Contains(output.String(), want) {
+		t.Errorf("output %q missing %q", output.String(), want)
+	}
+}
