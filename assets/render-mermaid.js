@@ -2,7 +2,7 @@ mermaid.initialize({
   startOnLoad: false,
   securityLevel: "strict",
   suppressErrorRendering: true,
-  theme: matchMedia("(prefers-color-scheme: dark)").matches ? "redux-dark" : "redux",
+  theme: matchMedia("(prefers-color-scheme: dark)").matches ? "redux-dark-color" : "redux-color",
 });
 
 function decodeHtmlEntities(text) {

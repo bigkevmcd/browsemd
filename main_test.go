@@ -198,7 +198,7 @@ func TestMermaidRenderingAssets(t *testing.T) {
 }
 
 func TestMermaidThemesAreAvailable(t *testing.T) {
-	for _, theme := range []string{"redux", "redux-dark"} {
+	for _, theme := range []string{"redux-color", "redux-dark-color"} {
 		quoted := []byte(`"` + theme + `"`)
 		if !bytes.Contains(renderMermaidScript, quoted) {
 			t.Errorf("render-mermaid.js does not select the %s theme", theme)
