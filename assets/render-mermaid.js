@@ -44,7 +44,54 @@ async function renderDiagrams() {
       const svg = typeof result === 'string' ? result : result.svg;
       const diagram = document.createElement("div");
       diagram.className = "mermaid-diagram";
-      diagram.innerHTML = svg;
+      const controls = document.createElement("div");
+      controls.className = "mermaid-zoom-controls";
+      controls.setAttribute("role", "group");
+      controls.setAttribute("aria-label", "Diagram zoom controls");
+
+      const viewport = document.createElement("div");
+      viewport.className = "mermaid-viewport";
+      viewport.tabIndex = 0;
+      viewport.setAttribute("role", "region");
+      viewport.setAttribute("aria-label", "Diagram, scroll to view");
+
+      const zoomLevel = document.createElement("span");
+      zoomLevel.className = "mermaid-zoom-level";
+      zoomLevel.setAttribute("aria-live", "polite");
+
+      const zoomButtons = [
+        { label: "Zoom out", text: "−", change: -0.25 },
+        { label: "Zoom in", text: "+", change: 0.25 },
+      ];
+      let scale = 1;
+      const setZoom = (value) => {
+        scale = Math.min(3, Math.max(0.5, value));
+        viewport.classList.toggle("zoomed", scale > 1);
+        viewport.querySelector("svg").style.width = `${scale * 100}%`;
+        viewport.querySelector("svg").style.maxWidth = "none";
+        zoomLevel.textContent = `${Math.round(scale * 100)}%`;
+        controls.querySelector('[aria-label="Zoom out"]').disabled = scale <= 0.5;
+        controls.querySelector('[aria-label="Zoom in"]').disabled = scale >= 3;
+      };
+
+      for (const { label, text, change } of zoomButtons) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.setAttribute("aria-label", label);
+        button.textContent = text;
+        button.addEventListener("click", () => setZoom(scale + change));
+        controls.append(button);
+      }
+
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.setAttribute("aria-label", "Reset zoom");
+      reset.textContent = "Reset";
+      reset.addEventListener("click", () => setZoom(1));
+      controls.append(zoomLevel, reset);
+      viewport.innerHTML = svg;
+      diagram.append(controls, viewport);
+      setZoom(1);
       block.parentElement.replaceWith(diagram);
     } catch (error) {
       console.error("Unable to render Mermaid diagram:", error);

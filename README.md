@@ -73,8 +73,10 @@ To browse a directory named `export`, specify it as `./export`.
   themes; unknown languages remain plain code. Headings have IDs for fragment links.
 - Fenced `mermaid` code blocks are rendered as diagrams in the browser. Mermaid
   11.12.3 is bundled for offline use (see [license](assets/mermaid-LICENSE));
-  JavaScript is required, and invalid diagrams retain their source with an error
-  message.
+  JavaScript is required. Use the controls above each diagram to zoom in or out
+  and reset its size; enlarged diagrams can be scrolled horizontally and
+  vertically, including with the keyboard. Invalid diagrams retain their source
+  with an error message.
 - Relative Markdown links and local PNG, JPEG, GIF, WebP, AVIF, ICO, and SVG images
   resolve relative to the document. Encode spaces and special URL characters
   in Markdown destinations (for example, `notes%20today.md`).

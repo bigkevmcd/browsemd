@@ -34,8 +34,13 @@ pre { overflow-x: auto; padding: 16px; background: #8882; border-radius: 6px; }
 code { font-family: ui-monospace, monospace; background: #8882; padding: .1em .25em; }
 pre code { background: none; padding: 0; }
 img { max-width: 100%; height: auto; }
-.mermaid-diagram { overflow-x: auto; text-align: center; }
-.mermaid-diagram svg { max-width: 100%; height: auto; }
+.mermaid-diagram { text-align: center; }
+.mermaid-zoom-controls { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-bottom: 8px; }
+.mermaid-zoom-controls button { font: inherit; cursor: pointer; }
+.mermaid-zoom-level { min-width: 4ch; text-align: center; }
+.mermaid-viewport { overflow: auto; }
+.mermaid-viewport.zoomed { max-height: 70vh; }
+.mermaid-viewport svg { display: block; max-width: 100%; height: auto; margin: 0; }
 .mermaid-error { color: light-dark(#b42318, #ffb4a9); }
 blockquote { margin-left: 0; padding-left: 16px; border-left: 4px solid #8886; }
 table { border-collapse: collapse; display: block; width: max-content; max-width: 100%; overflow-x: auto; }
