@@ -197,6 +197,18 @@ func TestMermaidRenderingAssets(t *testing.T) {
 	}
 }
 
+func TestMermaidThemesAreAvailable(t *testing.T) {
+	for _, theme := range []string{"redux", "redux-dark"} {
+		quoted := []byte(`"` + theme + `"`)
+		if !bytes.Contains(renderMermaidScript, quoted) {
+			t.Errorf("render-mermaid.js does not select the %s theme", theme)
+		}
+		if !bytes.Contains(mermaidScript, quoted) {
+			t.Errorf("the bundled Mermaid does not provide the %s theme", theme)
+		}
+	}
+}
+
 func TestUnsafeMarkdownIsNotExecutable(t *testing.T) {
 	b, dir := testBrowser(t)
 	writeFile(t, dir, "unsafe.md", "<script>alert('bad')</script>\n\n<img src=x onerror=alert(1)>\n\n[bad](javascript:alert%281%29)\n\n![external](https://example.com/image.png)\n")
