@@ -17,7 +17,7 @@ function sanitizeMermaidSource(source) {
 
   if (isSequenceDiagram) {
     return lines.map(line => {
-      const match = line.match(/^(\s*)([A-Z]+-+>>?[A-Z]+:\s*)(.*)$/);
+      const match = line.match(/^(\s*)(\w+\s*(?:-{1,2}>>?|-{1,2}[x)])[+-]?\s*\w+\s*:\s*)(.*)$/);
       if (match) {
         const [, indent, arrow, message] = match;
         const sanitizedMessage = message.replace(/;/g, ',');
