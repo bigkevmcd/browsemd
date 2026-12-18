@@ -103,6 +103,9 @@ func exportSite(root *os.Root, out string, opts exportOptions) error {
 	if err := e.dir("."); err != nil {
 		return err
 	}
+	if err := e.write(path.Join(staticAssetsDir, "sidebar.js"), sidebarScript); err != nil {
+		return err
+	}
 	if e.mermaid {
 		for name, data := range map[string][]byte{"mermaid.min.js": mermaidScript, "render-mermaid.js": renderMermaidScript} {
 			if err := e.write(path.Join(staticAssetsDir, name), data); err != nil {

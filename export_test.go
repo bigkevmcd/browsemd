@@ -347,3 +347,14 @@ func TestExportCleanChecksOverlapBeforeDeleting(t *testing.T) {
 	}
 	readOut(t, src, "a.md")
 }
+
+func TestExportSidebarScript(t *testing.T) {
+	out := testExport(t, map[string]string{"d/a.md": "# A"})
+	assertContains(t, readOut(t, out, "d/a.html"), `src="../_browsemd/sidebar.js"`)
+	readOut(t, out, "_browsemd/sidebar.js")
+}
+
+func TestExportSidebarSubdirectories(t *testing.T) {
+	out := testExport(t, map[string]string{"d/a.md": "# A", "d/sub/b.md": "# B"})
+	assertContains(t, readOut(t, out, "d/a.html"), `href="sub/index.html">sub/</a>`, `href="#subdirectories"`)
+}

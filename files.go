@@ -138,8 +138,8 @@ func readLimited(r io.Reader) ([]byte, error) {
 	return data, nil
 }
 
-func (b *browser) documentLinks(current string) ([]documentLink, error) {
-	dir := path.Dir(current)
+// sortedEntries reads the directory dir, sorted by name.
+func (b *browser) sortedEntries(dir string) ([]fs.DirEntry, error) {
 	file, err := b.root.Open(dir)
 	if err != nil {
 		return nil, err
@@ -150,6 +150,36 @@ func (b *browser) documentLinks(current string) ([]documentLink, error) {
 		return nil, err
 	}
 	slices.SortFunc(items, func(a, b fs.DirEntry) int { return compareNames(a.Name(), b.Name()) })
+	return items, nil
+}
+
+// subdirectoryLinks lists the visible subdirectories of current's directory.
+func (b *browser) subdirectoryLinks(current string) ([]entry, error) {
+	dir := path.Dir(current)
+	items, err := b.sortedEntries(dir)
+	if err != nil {
+		return nil, err
+	}
+	var links []entry
+	for _, item := range items {
+		if !item.IsDir() || isHiddenName(item.Name()) {
+			continue
+		}
+		u := fileURL(path.Join(dir, item.Name()), true)
+		if b.static {
+			u = staticURL(item.Name(), true)
+		}
+		links = append(links, entry{Name: item.Name(), URL: u, Dir: true})
+	}
+	return links, nil
+}
+
+func (b *browser) documentLinks(current string) ([]documentLink, error) {
+	dir := path.Dir(current)
+	items, err := b.sortedEntries(dir)
+	if err != nil {
+		return nil, err
+	}
 	var links []documentLink
 	for _, item := range items {
 		if item.IsDir() || isHiddenName(item.Name()) || !isMarkdown(item.Name()) {

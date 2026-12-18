@@ -81,6 +81,7 @@ type page struct {
 	Content template.HTML
 	Mermaid bool
 	Sidebar []documentLink
+	Subdirs []entry
 	Version string
 	Static  bool
 	Home    string
@@ -158,6 +159,10 @@ func (b *browser) markdownPage(name string, source []byte) (page, error) {
 	p.Mermaid = bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
 	var err error
 	p.Sidebar, err = b.documentLinks(name)
+	if err != nil {
+		return page{}, fmt.Errorf("%w: %w", errSidebar, err)
+	}
+	p.Subdirs, err = b.subdirectoryLinks(name)
 	if err != nil {
 		return page{}, fmt.Errorf("%w: %w", errSidebar, err)
 	}

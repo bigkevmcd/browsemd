@@ -318,12 +318,13 @@ func TestDocumentSidebar(t *testing.T) {
 		`href="/docs/empty.md">empty.md</a>`,
 		`href="/docs/alias.md">alias.md</a>`,
 		`href="/docs/unsafe.md">&lt;script&gt;`,
+		`href="/docs/folder.md/">folder.md/</a>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing sidebar output %q", want)
 		}
 	}
-	for _, unwanted := range []string{"root.md", "deeper.md", ".hidden.md", "private.txt", "escape.md", "Outside secret", "folder.md", "<img src=x"} {
+	for _, unwanted := range []string{"root.md", "deeper.md", ".hidden.md", "private.txt", "escape.md", "Outside secret", `href="/docs/folder.md"`, "<img src=x"} {
 		if strings.Contains(body, unwanted) {
 			t.Errorf("sidebar contains %q", unwanted)
 		}
@@ -664,5 +665,58 @@ func TestEmbeddedScriptsAreCacheable(t *testing.T) {
 	}
 	if cc := request(b, http.MethodGet, "/a.md").Header().Get("Cache-Control"); cc != "no-store" {
 		t.Errorf("page Cache-Control = %q, want no-store", cc)
+	}
+}
+
+func TestSidebarStateIsRemembered(t *testing.T) {
+	b, dir := testBrowser(t)
+	writeFile(t, dir, "a.md", "# A")
+	body := request(b, http.MethodGet, "/a.md").Body.String()
+	if !strings.Contains(body, `<script defer src="/.browsemd/sidebar.js"></script>`) {
+		t.Error("document page does not load sidebar.js")
+	}
+	if dirBody := request(b, http.MethodGet, "/").Body.String(); strings.Contains(dirBody, "sidebar.js") {
+		t.Error("directory page should not load sidebar.js")
+	}
+	w := request(b, http.MethodGet, "/.browsemd/sidebar.js")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "localStorage") {
+		t.Errorf("sidebar.js: %d, %q", w.Code, w.Body.String())
+	}
+}
+
+func TestSidebarLinksToSubdirectories(t *testing.T) {
+	b, dir := testBrowser(t)
+	for _, d := range []string{"docs/zeta", "docs/alpha", "docs/.secret", "other", "plain"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, dir, "docs/current.md", "# Current")
+	writeFile(t, dir, "docs/zeta/a.md", "# Z")
+	writeFile(t, dir, "docs/alpha/a.md", "# A")
+	writeFile(t, dir, "docs/.secret/a.md", "# S")
+	writeFile(t, dir, "other/a.md", "# O")
+	body := request(b, http.MethodGet, "/docs/current.md").Body.String()
+	alpha := strings.Index(body, `href="/docs/alpha/">alpha/</a>`)
+	zeta := strings.Index(body, `href="/docs/zeta/">zeta/</a>`)
+	if alpha < 0 || zeta < alpha {
+		t.Errorf("subdirectory links missing or unsorted: alpha=%d zeta=%d", alpha, zeta)
+	}
+	if alpha < strings.Index(body, `href="/docs/current.md"`) {
+		t.Error("subdirectories should come after the files")
+	}
+	jump := strings.Index(body, `<a class="jump" href="#subdirectories">`)
+	if jump < 0 || jump > strings.Index(body, `href="/docs/current.md"`) {
+		t.Error("missing jump link at the top of the sidebar")
+	}
+	if !strings.Contains(body, `<h2 id="subdirectories">Subdirectories</h2>`) {
+		t.Error("missing subdirectories heading")
+	}
+	if strings.Contains(body, ".secret") || strings.Contains(body, `href="/other/"`) {
+		t.Error("sidebar links to a hidden or unrelated directory")
+	}
+	writeFile(t, dir, "plain/b.md", "# B")
+	if strings.Contains(request(b, http.MethodGet, "/plain/b.md").Body.String(), "ubdirectories") {
+		t.Error("no heading or jump link expected without subdirectories")
 	}
 }

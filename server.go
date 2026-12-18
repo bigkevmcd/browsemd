@@ -28,6 +28,9 @@ var renderMermaidScript []byte
 //go:embed assets/live-reload.js
 var liveReloadScript []byte
 
+//go:embed assets/sidebar.js
+var sidebarScript []byte
+
 type embeddedScript struct {
 	data []byte
 	etag string
@@ -42,6 +45,7 @@ var embeddedScripts = sync.OnceValue(func() map[string]embeddedScript {
 		"/.browsemd/mermaid.min.js":    mermaidScript,
 		"/.browsemd/render-mermaid.js": renderMermaidScript,
 		"/.browsemd/live-reload.js":    liveReloadScript,
+		"/.browsemd/sidebar.js":        sidebarScript,
 	} {
 		sum := sha256.Sum256(data)
 		scripts[name] = embeddedScript{data: data, etag: `"` + hex.EncodeToString(sum[:]) + `"`}
